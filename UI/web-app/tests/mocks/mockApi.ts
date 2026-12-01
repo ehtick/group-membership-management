@@ -1,4 +1,5 @@
 import { Page, Route } from '@playwright/test';
+import { createMockApprovalActivity, createMockOnBehalfOfActivity, mockDashboardSummary } from './dashboardData';
 
 type JsonValue = Record<string, unknown> | Array<unknown>;
 
@@ -58,6 +59,12 @@ const settingKeyByName: Record<string, number> = {
   CopilotSuggestedPrompts: 15,
   IsAISearchForUserEnabled: 16,
   IsAIRunExplanationEnabled: 17,
+  IsAIRejectionFeedbackRefinementEnabled: 21,
+  IsAutoApprovalForLeaderAssistantEnabled: 22,
+  IsSensitiveAttributeScreeningEnabled: 23,
+  IsSensitiveScreeningEnabledForOrgLeader: 26,
+  IsSensitiveScreeningEnabledForLeaderAssistant: 27,
+  IsSensitiveScreeningEnabledForConfiguredAttribute: 28,
 };
 
 function resolveSettingKey(rawKey: string): number {
@@ -148,6 +155,7 @@ const mockRoles = {
   isAutoApproverReader: true,
   isAISettingsReader: true,
   isCustomMembershipProviderReader: true,
+  isDashboardReader: true,
   isFetchingRoles: false,
 };
 
@@ -319,8 +327,12 @@ function getJobDetailsById(syncJobId: string) {
   };
 }
 
-export async function registerMockApiRoutes(page: Page): Promise<void> {
-  const settingsState = defaultSettings.map((setting) => ({ ...setting }));
+export async function registerMockApiRoutes(page: Page, options?: { createGroupFeatureEnabled?: boolean }): Promise<void> {
+  const settingsState = defaultSettings.map(setting => ({
+    ...setting,
+    ...(setting.settingKey === 5 && options?.createGroupFeatureEnabled !== undefined
+      ? { settingValue: String(options.createGroupFeatureEnabled) } : {}),
+  }));
   const jobsState: MockJobItem[] = mockJobsPage.items.map((job) => ({ ...job }));
   const groupNamesById = new Map<string, string>();
   let lastCreatedGroupId = 'group-created-001';
@@ -410,6 +422,23 @@ export async function registerMockApiRoutes(page: Page): Promise<void> {
 
     if (method === 'GET' && path.endsWith('/api/v1/roles/getAllRoles')) {
       await fulfillJson(route, mockRoles);
+      return;
+    }
+
+    if (method === 'GET' && path.endsWith('/api/v1/dashboard/summary')) {
+      await fulfillJson(route, { statusCode: 200, errorCode: null, summary: mockDashboardSummary });
+      return;
+    }
+
+    if (method === 'GET' && path.endsWith('/api/v1/dashboard/approvals')) {
+      const windowDays = Number(requestUrl.searchParams.get('windowDays') ?? 7);
+      await fulfillJson(route, { statusCode: 200, errorCode: null, activity: createMockApprovalActivity(windowDays) });
+      return;
+    }
+
+    if (method === 'GET' && path.endsWith('/api/v1/dashboard/onbehalf')) {
+      const windowDays = Number(requestUrl.searchParams.get('windowDays') ?? 7);
+      await fulfillJson(route, { statusCode: 200, errorCode: null, activity: createMockOnBehalfOfActivity(windowDays) });
       return;
     }
 

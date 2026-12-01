@@ -2,17 +2,20 @@
 // Licensed under the MIT license.
 
 using Hosts.AutoApprover;
+using Microsoft.ApplicationInsights;
 using Microsoft.Extensions.Logging;
 using Models;
 using Models.ServiceBus;
 using Models.SyncJobChange;
 using Repositories.Contracts;
 using Repositories.Contracts.Helpers;
+using Repositories.Contracts.Helpers;
 using Services.AutoApprover.Contracts;
 using Services.AutoApprover.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace Services.AutoApprover
@@ -24,8 +27,13 @@ namespace Services.AutoApprover
         private readonly IGraphGroupRepository _graphGroupRepository;
         private readonly ISyncJobChangeRepository _syncJobChangeRepository;
         private readonly ISqlMembershipRepository _sqlMembershipRepository;
-        private readonly IDataFactoryRepository _dataFactoryRepository;
+        private readonly IAdfRunHistoryRepository _adfRunHistoryRepository;
+        private readonly IDatabaseSqlMembershipSourcesRepository _sqlMembershipSourcesRepository;
         private readonly ILogger<AutoApproverService> _logger;
+        private readonly TelemetryClient _telemetryClient;
+
+        // A submitted filter is caller-supplied text, so bound the match.
+        private static readonly TimeSpan SensitiveMatchTimeout = TimeSpan.FromSeconds(2);
 
         public AutoApproverService(
             IDatabaseSyncJobsRepository syncJobRepository,
@@ -33,16 +41,20 @@ namespace Services.AutoApprover
             IGraphGroupRepository graphGroupRepository,
             ISyncJobChangeRepository syncJobChangeRepository,
             ISqlMembershipRepository sqlMembershipRepository,
-            IDataFactoryRepository dataFactoryRepository,
-            ILogger<AutoApproverService> logger)
+            IAdfRunHistoryRepository adfRunHistoryRepository,
+            IDatabaseSqlMembershipSourcesRepository sqlMembershipSourcesRepository,
+            ILogger<AutoApproverService> logger,
+            TelemetryClient telemetryClient)
         {
             _syncJobRepository = syncJobRepository ?? throw new ArgumentNullException(nameof(syncJobRepository));
             _databaseSettingsRepository = databaseSettingsRepository ?? throw new ArgumentNullException(nameof(databaseSettingsRepository));
             _graphGroupRepository = graphGroupRepository ?? throw new ArgumentNullException(nameof(graphGroupRepository));
             _syncJobChangeRepository = syncJobChangeRepository ?? throw new ArgumentNullException(nameof(syncJobChangeRepository));
             _sqlMembershipRepository = sqlMembershipRepository ?? throw new ArgumentNullException(nameof(sqlMembershipRepository));
-            _dataFactoryRepository = dataFactoryRepository ?? throw new ArgumentNullException(nameof(dataFactoryRepository));
+            _adfRunHistoryRepository = adfRunHistoryRepository ?? throw new ArgumentNullException(nameof(adfRunHistoryRepository));
+            _sqlMembershipSourcesRepository = sqlMembershipSourcesRepository ?? throw new ArgumentNullException(nameof(sqlMembershipSourcesRepository));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            _telemetryClient = telemetryClient ?? throw new ArgumentNullException(nameof(telemetryClient));
         }
 
         public async Task ProcessAutoApprovalAsync(AutoApprovalQueueMessage message)
@@ -81,12 +93,24 @@ namespace Services.AutoApprover
                 return;
             }
 
-            var isGroupBasedAutoApprovalEnabled = await IsAutoApprovalForGroupBasedSyncsEnabledAsync();
-            var isOrgLeaderAutoApprovalEnabled = await IsAutoApprovalForRequestorIsOrgLeaderSyncsEnabledAsync();
-            var isPerPartAutoApprovalEnabled = await IsPerPartAutoApprovalEnabledAsync();
-            _logger.AutoApprovalModesResolved(isGroupBasedAutoApprovalEnabled, isOrgLeaderAutoApprovalEnabled, isPerPartAutoApprovalEnabled);
-
-            var shouldAutoApprove = await ShouldAutoApproveJobAsync(syncJob.Query, message.RequestorObjectId, isGroupBasedAutoApprovalEnabled, isOrgLeaderAutoApprovalEnabled, isPerPartAutoApprovalEnabled);
+            // WebApi has already verified that a config-only update leaves the query unchanged.
+            var isConfigurationApproval = message.Origin == AutoApprovalOrigin.ConfigUpdate
+                && message.ConfigurationQuery != null
+                && string.Equals(message.ConfigurationQuery, syncJob.Query, StringComparison.Ordinal);
+            if (message.Origin == AutoApprovalOrigin.ConfigUpdate && !isConfigurationApproval)
+            {
+                // A newer submission owns the current query; never evaluate it as the older requestor.
+                _logger.StaleConfigurationUpdateIgnored(message.SyncJobId);
+                return;
+            }
+            var shouldAutoApprove = isConfigurationApproval;
+            if (!shouldAutoApprove)
+            {
+                var isGroupBasedAutoApprovalEnabled = await IsAutoApprovalForGroupBasedSyncsEnabledAsync();
+                var isOrgLeaderAutoApprovalEnabled = await IsAutoApprovalForRequestorIsOrgLeaderSyncsEnabledAsync();
+                _logger.AutoApprovalModesResolved(isGroupBasedAutoApprovalEnabled, isOrgLeaderAutoApprovalEnabled);
+                shouldAutoApprove = await ShouldAutoApproveJobAsync(syncJob.Query, message.RequestorObjectId, isGroupBasedAutoApprovalEnabled, isOrgLeaderAutoApprovalEnabled);
+            }
 
             if (!shouldAutoApprove)
             {
@@ -96,12 +120,19 @@ namespace Services.AutoApprover
                 return;
             }
 
-            if (syncJob.StartDate < DateTime.UtcNow)
+            if (syncJob.StartDate < DateTime.UtcNow && message.Origin == AutoApprovalOrigin.Onboarding)
             {
+                // The onboarding path pushes StartDate out 24h so a freshly onboarded job does not run immediately.
+                // An update-originated approval must never expedite or reschedule an existing job, so the +24h push
+                // is skipped for both update origins (FR-017).
                 syncJob.StartDate = DateTime.UtcNow.AddHours(24);
             }
 
             syncJob.Status = SyncStatus.Idle.ToString();
+
+            var changeReason = message.Origin is AutoApprovalOrigin.Update or AutoApprovalOrigin.ConfigUpdate
+                ? SyncJobChangeReason.UpdateAutoApproved
+                : SyncJobChangeReason.OnboardingAutoApproved;
 
             var changedOnBehalfOfDisplayName = message.ChangedOnBehalfOfDisplayName;
             var changedOnBehalfOfObjectId = message.ChangedOnBehalfOfObjectId;
@@ -113,7 +144,7 @@ namespace Services.AutoApprover
                 ChangedByObjectId = requestorObjectId,
                 ChangedByDisplayName = message.RequestorDisplayName,
                 ChangeSource = SyncJobChangeSource.WebApp,
-                ChangeReason = SyncJobChangeReason.OnboardingAutoApproved.ToString(),
+                ChangeReason = changeReason.ToString(),
                 ChangeDetails = SyncJobSerializationHelper.SerializeSyncJob(syncJob),
                 BusinessJustification = message.BusinessJustification,
                 ChangedOnBehalfOfDisplayName = changedOnBehalfOfDisplayName != null && changedOnBehalfOfDisplayName != message.RequestorDisplayName ? changedOnBehalfOfDisplayName : null,
@@ -147,111 +178,34 @@ namespace Services.AutoApprover
             }
 
             _logger.SyncJobAutoApproved(message.SyncJobId);
+            if (isConfigurationApproval)
+            {
+                _logger.ConfigurationUpdateAutoApproved(message.SyncJobId);
+            }
+
+            // Emitted only once the approval and its audit row are durably persisted, so the dashboard
+            // count reconciles one-to-one with the OnboardingAutoApproved / UpdateAutoApproved rows in
+            // SyncJobChanges. The request type comes from the same message origin that chose the audit
+            // reason above, so the two can never disagree about whether this was an onboarding.
+            JobReviewedTelemetryHelper.TrackAutoApproval(
+                _telemetryClient,
+                message.SyncJobId,
+                syncJob.TargetOfficeGroupId,
+                syncJob.MembershipType,
+                JobReviewedTelemetryHelper.ToRequestType(message.Origin));
         }
 
-        private async Task<bool> ShouldAutoApproveJobAsync(string query, string userIdentity, bool isGroupBasedAutoApprovalEnabled, bool isOrgLeaderAutoApprovalEnabled, bool isPerPartAutoApprovalEnabled)
+        // Each setting switches on one way a part may qualify; with every path off nothing auto-approves.
+        private async Task<bool> ShouldAutoApproveJobAsync(string query, string userIdentity, bool isGroupBasedAutoApprovalEnabled, bool isOrgLeaderAutoApprovalEnabled)
         {
             try
             {
-                if (isPerPartAutoApprovalEnabled)
-                {
-                    var perPartApproval = await ShouldAutoApprovePerPartAsync(query, userIdentity);
-
-                    if (!perPartApproval && (isGroupBasedAutoApprovalEnabled || isOrgLeaderAutoApprovalEnabled))
-                        _logger.PerPartRuleTookPrecedence(isGroupBasedAutoApprovalEnabled, isOrgLeaderAutoApprovalEnabled);
-
-                    return perPartApproval;
-                }
-
-                if (isGroupBasedAutoApprovalEnabled)
-                {
-                    var groupMembershipApproval = await ShouldAutoApproveGroupMembershipJobAsync(query);
-                    if (groupMembershipApproval)
-                        return true;
-                }
-
-                if (isOrgLeaderAutoApprovalEnabled)
-                {
-                    var sqlMembershipApproval = await ShouldAutoApproveSqlMembershipJobAsync(query, userIdentity);
-                    if (sqlMembershipApproval)
-                        return true;
-                }
-
-                return false;
+                return await ShouldAutoApprovePerPartAsync(query, userIdentity, isGroupBasedAutoApprovalEnabled, isOrgLeaderAutoApprovalEnabled);
             }
             catch (Exception ex)
             {
                 _logger.AutoApprovalCheckError(ex);
                 return false;
-            }
-        }
-
-        private async Task<bool> ShouldAutoApproveGroupMembershipJobAsync(string query)
-        {
-            try
-            {
-                if (!JsonParser.IsGroupMembershipOnlyQuery(query))
-                    return false;
-
-                var groupIds = JsonParser.GetGroupMembershipSourceIds(query);
-                if (groupIds == null || groupIds.Count == 0)
-                    return false;
-
-                var groups = await _graphGroupRepository.GetGroupsAsync(groupIds);
-
-                var hiddenGroupFound = groups.Any(group => string.Equals(group.Visibility, "HiddenMembership", StringComparison.OrdinalIgnoreCase));
-                if (hiddenGroupFound)
-                {
-                    return false;
-                }
-
-                _logger.GroupVisibilityApprovalGranted(groupIds.Count);
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _logger.GroupMembershipApprovalCheckError(ex);
-                return false;
-            }
-        }
-
-        private async Task<bool> ShouldAutoApproveSqlMembershipJobAsync(string query, string userIdentity)
-        {
-            try
-            {
-                var userDetails = await GetUserOnPremisesImmutableIdAsync(userIdentity);
-                if (string.IsNullOrEmpty(userDetails))
-                    return false;
-
-                if (!int.TryParse(userDetails, out var userImmutableId))
-                    return false;
-
-                if (!JsonParser.IsSingleSqlMembershipQueryWithManagerId(query, userImmutableId))
-                    return false;
-
-                _logger.SqlMembershipApprovalGranted();
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                _logger.SqlMembershipApprovalCheckError(ex);
-                return false;
-            }
-        }
-
-        private async Task<string> GetUserOnPremisesImmutableIdAsync(string userIdentity)
-        {
-            try
-            {
-                var user = await _graphGroupRepository.GetUserWithOnPremisesImmutableIdAsync(userIdentity, null);
-                return user?.OnPremisesImmutableId;
-            }
-            catch (Exception ex)
-            {
-                _logger.UserImmutableIdRetrievalError(ex);
-                return null;
             }
         }
 
@@ -283,24 +237,38 @@ namespace Services.AutoApprover
             }
         }
 
-        private async Task<bool> IsPerPartAutoApprovalEnabledAsync()
+        // IsPerPartAutoApprovalEnabled is no longer read; the member stays so existing rows are not orphaned.
+
+        private async Task<bool> IsAutoApprovalForLeaderAssistantEnabledAsync()
         {
             try
             {
-                var setting = await _databaseSettingsRepository.GetSettingByKeyAsync(SettingKey.IsPerPartAutoApprovalEnabled);
+                var setting = await _databaseSettingsRepository.GetSettingByKeyAsync(SettingKey.IsAutoApprovalForLeaderAssistantEnabled);
                 return setting != null && string.Equals(setting.SettingValue, "true", StringComparison.OrdinalIgnoreCase);
             }
             catch (Exception ex)
             {
-                _logger.SettingRetrievalError(nameof(SettingKey.IsPerPartAutoApprovalEnabled), ex);
+                _logger.LeaderAssistantSettingRetrievalError(ex);
                 return false;
             }
         }
 
-        // Per-Part Rule: evaluates each source part independently (Group parts by Graph visibility/owner,
-        // SQL parts by manager-self identity) and approves the whole submission only when every part passes.
-        // Any failure resolves to reject the part (fail-closed).
-        private async Task<bool> ShouldAutoApprovePerPartAsync(string query, string userIdentity)
+        private async Task<bool> IsAutoApprovalForConfiguredAttributeEnabledAsync()
+        {
+            try
+            {
+                var setting = await _databaseSettingsRepository.GetSettingByKeyAsync(SettingKey.IsAutoApprovalForConfiguredAttributeEnabled);
+                return setting != null && string.Equals(setting.SettingValue, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                _logger.ConfiguredAttributeSettingRetrievalError(ex);
+                return false;
+            }
+        }
+
+        // Approved only when every part qualifies through an enabled path; any failure rejects.
+        private async Task<bool> ShouldAutoApprovePerPartAsync(string query, string userIdentity, bool isGroupBasedEnabled, bool isOrgLeaderEnabled)
         {
             try
             {
@@ -314,18 +282,49 @@ namespace Services.AutoApprover
                 }
 
                 int? employeeId = null;
+                string tableName = null;
+
+                // Read only when a SQL part exists, so it costs nothing elsewhere.
+                var isLeaderAssistantEnabled = false;
+                var isConfiguredEnabled = false;
+                var screening = new PathScreening();
+                var sensitiveAttributes = new SensitiveAttributeCache();
+
                 if (parts.Any(p => p.Type == SourcePart.SqlMembershipType))
                 {
-                    var tableName = await ResolveUsersTableNameAsync();
-                    if (!string.IsNullOrEmpty(tableName))
+                    isLeaderAssistantEnabled = await IsAutoApprovalForLeaderAssistantEnabledAsync();
+                    _logger.LeaderAssistantPathResolved(isLeaderAssistantEnabled);
+
+                    isConfiguredEnabled = await IsAutoApprovalForConfiguredAttributeEnabledAsync();
+                    _logger.ConfiguredAttributePathResolved(isConfiguredEnabled);
+
+                    // Loaded even when screening is off so the logged count always reflects what is configured.
+                    screening = await ResolvePathScreeningAsync();
+                    await LoadSensitiveAttributesAsync(sensitiveAttributes, screening.Any);
+
+                    _logger.SensitiveScreeningResolved(screening.OrgLeader, screening.LeaderAssistant, screening.ConfiguredAttribute, sensitiveAttributes.Names.Count);
+                }
+
+                // Resolved only when a SQL path is on, so a disabled path costs no lookup.
+                if ((isOrgLeaderEnabled || isLeaderAssistantEnabled || isConfiguredEnabled) && parts.Any(p => p.Type == SourcePart.SqlMembershipType))
+                {
+                    tableName = await ResolveUsersTableNameAsync();
+
+                    // Only the manager-self comparison needs the requestor's employee id.
+                    if (isOrgLeaderEnabled && !string.IsNullOrEmpty(tableName))
                         employeeId = await ResolveEmployeeIdAsync(userIdentity, tableName);
 
                     _logger.SqlPartEvaluationContext(
                         string.IsNullOrEmpty(tableName) ? "(unresolved)" : tableName,
-                        employeeId != null ? "resolved" : "not found");
+                        !isOrgLeaderEnabled ? "not read (manager-self path disabled)"
+                            : employeeId != null ? "resolved" : "not found");
                 }
 
+                // One profile read per distinct leader per submission, shared across parts.
+                var assistantCache = new Dictionary<int, AssistantLookup>();
+
                 var mix = new PartApprovalMix();
+                var configuredState = new ConfiguredAttributeState();
 
                 for (var i = 0; i < parts.Count; i++)
                 {
@@ -335,26 +334,26 @@ namespace Services.AutoApprover
                     switch (part.Type)
                     {
                         case SourcePart.GroupMembershipType:
-                            rejection = await EvaluateGroupPartAsync(part, userIdentity, i, mix);
+                            rejection = await EvaluateGroupPartAsync(part, userIdentity, isGroupBasedEnabled, i, mix);
                             break;
                         case SourcePart.SqlMembershipType:
-                            rejection = EvaluateSqlPart(part, employeeId, i, mix);
-                            break;
+                            rejection = await EvaluateSqlPartAsync(part, employeeId, userIdentity, tableName, isOrgLeaderEnabled, isLeaderAssistantEnabled, isConfiguredEnabled, screening, sensitiveAttributes, assistantCache, i, mix, configuredState);
+                                                        break;
                         default:
                             rejection = Reject(part, i, SourcePartRejectionReason.Unknown_Type,
-                                $"'{part.Type}' is not a source type the Per-Part Rule can evaluate");
+                                $"'{part.Type}' is not a source type that can be evaluated");
                             break;
                     }
 
                     if (rejection != null)
                     {
-                        _logger.PerPartRuleDeclined(i, part.Type, part.SourceDescriptor, rejection.Value.Reason.ToString(),
-                            rejection.Value.Details, i + 1, parts.Count, mix.SqlApproved, mix.GroupPublic, mix.GroupOwner);
+                        _logger.PerPartRuleDeclined(i, part.Type, part.SourceDescriptor, rejection.Value.ReasonText,
+                            rejection.Value.Details, i + 1, parts.Count, mix.SqlManagerSelf, mix.SqlAssistant, mix.SqlConfigured, mix.GroupPublic, mix.GroupOwner);
                         return false;
                     }
                 }
 
-                _logger.PerPartRuleApproved(mix.SqlApproved, mix.GroupPublic, mix.GroupOwner, parts.Count);
+                _logger.PerPartRuleApproved(mix.SqlManagerSelf, mix.SqlAssistant, mix.SqlConfigured, mix.GroupPublic, mix.GroupOwner, parts.Count);
                 return true;
             }
             catch (Exception ex)
@@ -364,18 +363,270 @@ namespace Services.AutoApprover
             }
         }
 
+        // A path with no saved setting follows the legacy global switch, so existing deployments keep their behaviour.
+        private async Task<PathScreening> ResolvePathScreeningAsync()
+        {
+            var global = await IsSensitiveAttributeScreeningEnabledAsync();
+
+            return new PathScreening(
+                await ReadPathScreeningAsync(SettingKey.IsSensitiveScreeningEnabledForOrgLeader, global),
+                await ReadPathScreeningAsync(SettingKey.IsSensitiveScreeningEnabledForLeaderAssistant, global),
+                await ReadPathScreeningAsync(SettingKey.IsSensitiveScreeningEnabledForConfiguredAttribute, global));
+        }
+
+        // Unreadable means screening stays on, so a Sensitive filter goes to manual review instead of being auto-approved.
+        private async Task<bool> ReadPathScreeningAsync(SettingKey key, bool fallback)
+        {
+            try
+            {
+                var setting = await _databaseSettingsRepository.GetSettingByKeyAsync(key);
+                return setting == null ? fallback : string.Equals(setting.SettingValue, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                _logger.SensitiveScreeningSettingRetrievalError(ex);
+                return true;
+            }
+        }
+
+        // Unreadable means screening stays on, same as the per-path read.
+        private async Task<bool> IsSensitiveAttributeScreeningEnabledAsync()
+        {
+            try
+            {
+                var setting = await _databaseSettingsRepository.GetSettingByKeyAsync(SettingKey.IsSensitiveAttributeScreeningEnabled);
+                return setting != null && string.Equals(setting.SettingValue, "true", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex)
+            {
+                _logger.SensitiveScreeningSettingRetrievalError(ex);
+                return true;
+            }
+        }
+
+        // Enabled is ignored: an attribute hidden from the query builder can still be Sensitive.
+        private async Task<SensitiveAttributeCache> LoadSensitiveAttributesAsync(SensitiveAttributeCache cache, bool screeningEnabled)
+        {
+            if (cache.Loaded)
+                return cache;
+
+            cache.Loaded = true;
+
+            try
+            {
+                var attributes = await _sqlMembershipSourcesRepository.GetDefaultSourceAttributesAsync();
+
+                cache.Names = attributes?
+                    .Where(a => a != null && a.IsSensitive && !string.IsNullOrWhiteSpace(a.Name))
+                    .Select(a => a.Name)
+                    .ToList() ?? new List<string>();
+            }
+            catch (Exception ex)
+            {
+                // Only an error when screening is on; with it off the list is informational and nothing fails closed.
+                if (screeningEnabled)
+                    _logger.SensitiveAttributeListReadError(ex);
+
+                cache.Failed = true;
+                cache.Names = new List<string>();
+            }
+
+            return cache;
+        }
+
+        // Called only after an identity check passed, so it never masks an identity mismatch.
+        private PartRejection? ScreenFilter(SourcePart part, bool screeningEnabled, SensitiveAttributeCache cache, int partIndex)
+        {
+            if (!screeningEnabled || part.Filter == null)
+                return null;
+
+            if (cache.Failed)
+                return Reject(part, partIndex, SourcePartRejectionReason.Sensitive_List_Unavailable,
+                    "the list of Sensitive attributes could not be read, so the filter on this source could not be screened; the submission needs manual review");
+
+            // An empty list is not a failure: nothing is marked Sensitive, so nothing is blocked.
+            foreach (var name in cache.Names)
+            {
+                bool matched;
+
+                try
+                {
+                    matched = Regex.IsMatch(part.Filter, $@"\b{Regex.Escape(name)}\b", RegexOptions.IgnoreCase, SensitiveMatchTimeout);
+                }
+                catch (RegexMatchTimeoutException)
+                {
+                    return Reject(part, partIndex, SourcePartRejectionReason.Sensitive_List_Unavailable,
+                        "the filter on this source could not be screened within the time allowed; the submission needs manual review");
+                }
+
+                if (matched)
+                {
+                    _logger.SqlPartRejectedBySensitiveFilter(partIndex, name);
+                    return Reject(part, partIndex, SourcePartRejectionReason.Sensitive_Filter,
+                        $"the filter on this source references '{name}', which is marked Sensitive");
+                }
+            }
+
+            return null;
+        }
+
+        // Approves when the requestor's configured attributes match the admin-configured values and the requestor
+        // is in the manager's reporting chain. Returns null when the part qualifies.
+        private async Task<PartRejection?> EvaluateConfiguredAttributeAsync(SourcePart part, string requestorObjectId, string tableName, ConfiguredAttributeState state)
+        {
+            try
+            {
+                if (!state.Loaded)
+                {
+                    state.Loaded = true;
+                    state.UnavailableReason = await LoadConfiguredAttributeAsync(state, requestorObjectId, tableName);
+                }
+
+                if (state.UnavailableReason != null)
+                    return ConfiguredRuleUnavailable(state.UnavailableReason);
+
+                if (!state.ValuesMatch)
+                    return new PartRejection(SourcePartRejectionReason.Configured_Values_Mismatch,
+                        "the requestor's attribute values do not match the configured-attribute values");
+
+                if (await IsInManagerOrgAsync(part.ManagerId.Value, tableName, state))
+                    return null;
+
+                return new PartRejection(SourcePartRejectionReason.Configured_Not_In_Manager_Chain,
+                    $"the requestor is not within the configured depth of {state.MaxDepth}");
+            }
+            catch (Exception ex)
+            {
+                _logger.ConfiguredAttributeRuleError("evaluation_failed", ex);
+                return ConfiguredRuleUnavailable("evaluation_failed");
+            }
+        }
+
+        private static PartRejection ConfiguredRuleUnavailable(string reason) =>
+            new(SourcePartRejectionReason.Configured_Rule_Unavailable,
+                $"the configured-attribute path could not be evaluated ({reason}); the submission needs manual review");
+
+        // Manager is level 1, so the allowed levels below the manager are queried as MaxDepth + 1.
+        private async Task<bool> IsInManagerOrgAsync(int managerId, string tableName, ConfiguredAttributeState state)
+        {
+            if (state.InManagerOrg.TryGetValue(managerId, out var cached))
+                return cached;
+
+            var requestorId = state.RequestorEmployeeId.ToString();
+            var members = await _sqlMembershipRepository.GetChildEntitiesAsync($"EmployeeId = {requestorId}", managerId, tableName, state.MaxDepth + 1);
+            return state.InManagerOrg[managerId] = members.Any(member => member.PersonnelNumber == requestorId);
+        }
+
+        // Returns why the rule cannot apply to this submission, or null when it can.
+        private async Task<string> LoadConfiguredAttributeAsync(ConfiguredAttributeState state, string requestorObjectId, string tableName)
+        {
+            ConfiguredAttributeApprovalConfiguration configuration;
+
+            try
+            {
+                configuration = await _databaseSettingsRepository.GetConfiguredAttributeApprovalAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.ConfiguredAttributeRuleError("configuration_unavailable", ex);
+                return "configuration_unavailable";
+            }
+
+            try
+            {
+                configuration.Validate();
+            }
+            catch (Exception ex)
+            {
+                _logger.ConfiguredAttributeRuleError("configuration_invalid", ex);
+                return "configuration_invalid";
+            }
+
+            if (string.IsNullOrEmpty(tableName))
+                return "table_unresolved";
+
+            state.MaxDepth = configuration.MaxDepth;
+            List<SqlMembershipAttribute> attributes;
+            try
+            {
+                var settings = await _sqlMembershipSourcesRepository.GetDefaultSourceAttributesAsync();
+                var columns = await _sqlMembershipRepository.GetColumnDetailsAsync(tableName);
+                attributes = ConfiguredAttributeApprovalMetadata.Resolve(columns, settings);
+            }
+            catch (Exception ex)
+            {
+                _logger.ConfiguredAttributeRuleError("metadata_unavailable", ex);
+                return "metadata_unavailable";
+            }
+
+            var rows = new List<(ConfiguredAttributeApprovalRow Row, SqlMembershipAttribute Attribute)>();
+            foreach (var row in configuration.Attributes)
+            {
+                var attribute = attributes.FirstOrDefault(a => string.Equals(a.Name, row.Attribute, StringComparison.OrdinalIgnoreCase));
+                if (!ConfiguredAttributeApprovalMetadata.IsEligible(attribute))
+                    return "attribute_ineligible";
+                rows.Add((row, attribute));
+            }
+
+            Dictionary<string, string> profile;
+            try
+            {
+                profile = await _sqlMembershipRepository.GetUserAttributesAsync(requestorObjectId, tableName);
+            }
+            catch (Exception ex)
+            {
+                _logger.ConfiguredAttributeRuleError("profile_unavailable", ex);
+                return "profile_unavailable";
+            }
+
+            if (profile == null)
+                return "requestor_not_found";
+            if (!profile.TryGetValue("EmployeeId", out var employeeIdText) || !int.TryParse(employeeIdText, out var employeeId))
+                return "requestor_employee_id_unavailable";
+            state.RequestorEmployeeId = employeeId;
+
+            // Every configured attribute must match (AND); the requestor's value may match any configured value (OR).
+            state.ValuesMatch = rows.All(entry =>
+            {
+                var column = ConfiguredAttributeApprovalMetadata.GetColumnName(entry.Attribute);
+                if (!profile.TryGetValue(column, out var raw)
+                    || !ConfiguredAttributeApprovalMetadata.TryCanonicalize(NormalizeRaw(raw, entry.Attribute.Type), entry.Attribute.Type, out var canonical))
+                    return false;
+
+                return entry.Row.Values.Any(value =>
+                    ConfiguredAttributeApprovalMetadata.TryCanonicalize(value, entry.Attribute.Type, out var configured)
+                    && string.Equals(configured, canonical, StringComparison.Ordinal));
+            });
+
+            return null;
+        }
+
+        // GetUserAttributesAsync stringifies values with ToString, so bit and date need mapping back to their canonical forms.
+        private static string NormalizeRaw(string raw, string type)
+        {
+            switch (type?.ToLowerInvariant())
+            {
+                case "bit":
+                    return bool.TryParse(raw, out var flag) ? (flag ? "1" : "0") : raw;
+                case "date":
+                    return DateTime.TryParse(raw, out var date) ? date.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) : raw;
+                default:
+                    return raw;
+            }
+        }
+
         private async Task<string> ResolveUsersTableNameAsync()
         {
             try
             {
-                var runId = await _dataFactoryRepository.GetMostRecentSucceededRunIdAsync();
-                if (string.IsNullOrEmpty(runId))
+                var adfRun = await _adfRunHistoryRepository.GetLatestAdfRunAsync();
+                if (adfRun is null)
                 {
-                    _logger.RunIdRetrievalError(new InvalidOperationException("GetMostRecentSucceededRunIdAsync returned an empty run id."));
+                    _logger.RunIdRetrievalError(new InvalidOperationException("No eligible ADF run is available; see the AdfRunHistoryRepository warning for the cause."));
                     return null;
                 }
 
-                return runId.Replace("-", string.Empty);
+                return adfRun.GetTableName();
             }
             catch (Exception ex)
             {
@@ -401,8 +652,13 @@ namespace Services.AutoApprover
 
         // Returns null when the part is approved, otherwise the reason it was rejected and a
         // human-readable detail (group visibility, employee id mismatch, ...) explaining that reason.
-        private async Task<PartRejection?> EvaluateGroupPartAsync(SourcePart part, string userIdentity, int partIndex, PartApprovalMix mix)
+        private async Task<PartRejection?> EvaluateGroupPartAsync(SourcePart part, string userIdentity, bool isGroupBasedEnabled, int partIndex, PartApprovalMix mix)
         {
+            // Checked before the directory is touched, so a disabled path costs nothing.
+            if (!isGroupBasedEnabled)
+                return Reject(part, partIndex, SourcePartRejectionReason.Group_Path_Disabled,
+                    "auto-approval for group-based sources is switched off, so this part has no enabled way to qualify; the submission needs manual review");
+
             if (!Guid.TryParse(part.SourceGroupId, out var groupId))
                 return Reject(part, partIndex, SourcePartRejectionReason.Group_NotFound, "source id is not a valid group id");
 
@@ -453,39 +709,155 @@ namespace Services.AutoApprover
         }
 
         // Returns null when the part is approved, otherwise the reason it was rejected and a detail.
-        private PartRejection? EvaluateSqlPart(SourcePart part, int? employeeId, int partIndex, PartApprovalMix mix)
+        private async Task<PartRejection?> EvaluateSqlPartAsync(
+            SourcePart part,
+            int? employeeId,
+            string userIdentity,
+            string tableName,
+            bool isOrgLeaderEnabled,
+            bool isLeaderAssistantEnabled,
+            bool isConfiguredEnabled,
+            PathScreening screening,
+            SensitiveAttributeCache sensitiveAttributes,
+            Dictionary<int, AssistantLookup> assistantCache,
+            int partIndex,
+            PartApprovalMix mix,
+            ConfiguredAttributeState configuredState)
         {
-            // Checked before the EmployeeId lookup: a filter-only SQL source names no manager, so no
-            // requestor identity could ever approve it. Reporting a missing EmployeeId here would send
-            // an operator after HR data that would not change the outcome.
+            // Reported ahead of the data-driven reasons: the remedy is an admin setting.
+            if (!isOrgLeaderEnabled && !isLeaderAssistantEnabled && !isConfiguredEnabled)
+                return Reject(part, partIndex, SourcePartRejectionReason.Sql_Paths_Disabled,
+                    "every auto-approval path for SQL sources is switched off, so this part has no enabled way to qualify; the submission needs manual review");
+
+            // A filter-only SQL source names no manager, so neither SQL path has a leader to match.
             if (part.ManagerId == null)
                 return Reject(part, partIndex, SourcePartRejectionReason.Sql_NoManagerId,
-                    "the SQL source is filter-only and names no manager, so there is no manager-self relationship to verify; the submission needs manual review");
-
-            if (employeeId == null)
-                return Reject(part, partIndex, SourcePartRejectionReason.EmployeeId_Missing,
-                    "the requestor has no EmployeeId in the users table");
+                    "the SQL source is filter-only and names no manager, so there is no manager relationship to verify; the submission needs manual review");
 
             // Requestor is the manager referenced in the query — approve. Only manager.id is compared;
             // filter, manager.depth and exclusionary are deliberately not considered. Ignoring them is
             // the safe direction: SqlMembershipRepository.GetChildEntitiesAsync seeds its recursive CTE
             // on this manager and recurses strictly downward (ON e.ManagerId = emp.EmployeeId), so a
             // filter or depth can only narrow the requestor's own subtree, never reach outside it.
-            if (employeeId.Value == part.ManagerId.Value)
+            // Evaluated before the assistant path so manager-self never triggers a profile read.
+            if (isOrgLeaderEnabled && employeeId != null && employeeId.Value == part.ManagerId.Value)
             {
+                // Managing an org does not license a sensitive filter across it.
+                var screened = ScreenFilter(part, screening.OrgLeader, sensitiveAttributes, partIndex);
+                if (screened != null)
+                    return screened;
+
                 _logger.SqlPartApprovedByManagerSelf(partIndex);
-                mix.SqlApproved++;
+                mix.SqlManagerSelf++;
                 return null;
             }
 
-            return Reject(part, partIndex, SourcePartRejectionReason.Requestor_Manager_Mismatch,
-                "the requestor is not the manager referenced in the query");
+            // One failure per path that ran; held back so a part another path approves is never logged as rejected.
+            var failures = new List<PartRejection>();
+
+            if (isOrgLeaderEnabled)
+                failures.Add(employeeId == null
+                    ? new PartRejection(SourcePartRejectionReason.EmployeeId_Missing, "the requestor has no EmployeeId in the users table")
+                    : new PartRejection(SourcePartRejectionReason.Requestor_Manager_Mismatch, "the requestor is not the manager referenced in the query"));
+
+            if (isLeaderAssistantEnabled)
+            {
+                var lookup = await ResolveAssistantsAsync(part.ManagerId.Value, tableName, assistantCache, partIndex);
+
+                if (lookup.Status == AssistantLookupStatus.LeaderUnresolved)
+                    failures.Add(new PartRejection(SourcePartRejectionReason.Manager_Identity_Unresolved,
+                        "the manager referenced in the query has no resolvable directory identity, so an assistant relationship could not be verified"));
+                else if (lookup.Status == AssistantLookupStatus.Unavailable)
+                    failures.Add(new PartRejection(SourcePartRejectionReason.Assistant_Lookup_Unavailable,
+                        "the manager's published assistant could not be read, so an assistant relationship could not be verified"));
+                // The object id is the match key; the manager published this person as acting for them.
+                else if (lookup.Assistants.Any(a => string.Equals(a.ObjectId.ToString(), userIdentity, StringComparison.OrdinalIgnoreCase)))
+                {
+                    // An assistant is further from the data owner, so screening applies here too.
+                    var screened = ScreenFilter(part, screening.LeaderAssistant, sensitiveAttributes, partIndex);
+                    if (screened != null)
+                        return screened;
+
+                    _logger.SqlPartApprovedByAssistant(partIndex);
+                    mix.SqlAssistant++;
+                    return null;
+                }
+                else
+                    failures.Add(new PartRejection(SourcePartRejectionReason.Requestor_Not_Assistant,
+                        "the requestor is not a published assistant of the manager referenced in the query"));
+            }
+
+            if (isConfiguredEnabled)
+            {
+                var configuredRejection = await EvaluateConfiguredAttributeAsync(part, userIdentity, tableName, configuredState);
+                if (configuredRejection == null)
+                {
+                    var screened = ScreenFilter(part, screening.ConfiguredAttribute, sensitiveAttributes, partIndex);
+                    if (screened != null)
+                        return screened;
+
+                    _logger.SqlPartApprovedByConfiguredAttribute(partIndex);
+                    mix.SqlConfigured++;
+                    return null;
+                }
+
+                failures.Add(configuredRejection.Value);
+            }
+
+            return Reject(part, partIndex, PartRejection.Combine(failures));
         }
 
-        private PartRejection Reject(SourcePart part, int partIndex, SourcePartRejectionReason reason, string details)
+        private async Task<AssistantLookup> ResolveAssistantsAsync(int managerId, string tableName, Dictionary<int, AssistantLookup> cache, int partIndex)
         {
-            _logger.SourcePartRejected(partIndex, part.Type, part.SourceDescriptor, reason.ToString(), details);
-            return new PartRejection(reason, details);
+            if (cache.TryGetValue(managerId, out var cached))
+                return cached;
+
+            var lookup = await LookupAssistantsAsync(managerId, tableName, partIndex);
+            cache[managerId] = lookup;
+            return lookup;
+        }
+
+        // Failures resolve to a status so neither can look like "this leader has no assistant".
+        private async Task<AssistantLookup> LookupAssistantsAsync(int managerId, string tableName, int partIndex)
+        {
+            Guid leaderObjectId;
+
+            try
+            {
+                if (string.IsNullOrEmpty(tableName))
+                    throw new InvalidOperationException("The users table name could not be resolved.");
+
+                // Only the leader's directory id is needed; GetOrgLeaderAsync would also walk the whole reporting tree for a depth this path discards.
+                var azureObjectId = await _sqlMembershipRepository.GetUserAzureObjectIdAsync(managerId, tableName);
+
+                if (!Guid.TryParse(azureObjectId, out leaderObjectId))
+                    throw new InvalidOperationException("The manager has no usable directory object id in the users table.");
+            }
+            catch (Exception ex)
+            {
+                _logger.ManagerIdentityResolveError(partIndex, ex);
+                return new AssistantLookup(AssistantLookupStatus.LeaderUnresolved, null);
+            }
+
+            try
+            {
+                var assistants = await _graphGroupRepository.GetAssistantsAsync(leaderObjectId);
+                return new AssistantLookup(AssistantLookupStatus.Resolved, assistants ?? new List<AzureADUser>());
+            }
+            catch (Exception ex)
+            {
+                _logger.AssistantLookupError(partIndex, ex);
+                return new AssistantLookup(AssistantLookupStatus.Unavailable, null);
+            }
+        }
+
+        private PartRejection Reject(SourcePart part, int partIndex, SourcePartRejectionReason reason, string details) =>
+            Reject(part, partIndex, new PartRejection(reason, details));
+
+        private PartRejection Reject(SourcePart part, int partIndex, PartRejection rejection)
+        {
+            _logger.SourcePartRejected(partIndex, part.Type, part.SourceDescriptor, rejection.ReasonText, rejection.Details);
+            return rejection;
         }
     }
 }

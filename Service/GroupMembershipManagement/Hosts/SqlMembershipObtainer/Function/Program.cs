@@ -9,12 +9,15 @@ using Hosts.FunctionBase;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Azure.Functions.Worker.ApplicationInsights;
 using Repositories.BlobStorage;
 using Repositories.Contracts;
 using Repositories.Contracts.InjectConfig;
-using Repositories.DataFactory;
+using Microsoft.EntityFrameworkCore;
+using Repositories.EntityFramework;
+using Repositories.EntityFramework.AdfContexts;
 using Repositories.ServiceBusQueue;
 using Repositories.SqlMembershipRepository;
 using Models;
@@ -66,18 +69,16 @@ namespace Hosts.SqlMembershipObtainer
                         new KeyVaultSecret<ISqlMembershipRepository>(CommonServices.GetValueOrThrowBase(configuration, "sqlServerMSIConnectionString")));
                     services.AddSingleton<ISqlMembershipRepository, SqlMembershipRepository>();
 
-                    services.AddSingleton<IDataFactorySecret<IDataFactoryRepository>>(new DataFactorySecrets<IDataFactoryRepository>(
-                        CommonServices.GetValueOrThrowBase(configuration, "pipeline"),
-                        CommonServices.GetValueOrThrowBase(configuration, "dataFactoryName"),
-                        CommonServices.GetValueOrThrowBase(configuration, "subscriptionId"),
-                        CommonServices.GetValueOrThrowBase(configuration, "dataResourceGroup")));
-
-                    services.AddSingleton<IDataFactoryRepository, DataFactoryRepository>();
+                    services.AddDbContext<AdfContext>(options =>
+                        options.UseSqlServer(CommonServices.GetValueOrThrowBase(configuration, "sqlServerMSIConnectionString"), sqlServerOptions =>
+                        {
+                            sqlServerOptions.EnableRetryOnFailure();
+                        }));
+                    services.AddScoped<IAdfRunHistoryRepository, AdfRunHistoryRepository>();
 
                     services.AddGraphAPIClient();
 
                     services.AddScoped<ISyncJobStatusService, SyncJobStatusService>();
-                    services.AddSingleton<IDataFactoryService, DataFactoryService>();
                     services.AddScoped<ISqlMembershipObtainerService, SqlMembershipObtainerService>();
 
                     services.AddSingleton<IServiceBusQueueRepository, ServiceBusQueueRepository>(services =>
@@ -86,6 +87,21 @@ namespace Hosts.SqlMembershipObtainer
                         var client = services.GetRequiredService<ServiceBusClient>();
                         var sender = client.CreateSender(membershipAggregatorQueue);
                         return new ServiceBusQueueRepository(sender);
+                    });
+
+                    // The notifications queue repository is built inline (not resolved from DI) so it targets the
+                    // notifications queue rather than the membership-aggregator queue registered above as the default
+                    // IServiceBusQueueRepository.
+                    services.AddScoped<INotificationSenderService, NotificationSenderService>(services =>
+                    {
+                        var notificationsQueue = configuration["serviceBusNotificationsQueue"];
+                        var client = services.GetRequiredService<ServiceBusClient>();
+                        var sender = client.CreateSender(notificationsQueue);
+                        var notificationsQueueRepository = new ServiceBusQueueRepository(sender);
+
+                        return new NotificationSenderService(
+                            notificationsQueueRepository,
+                            services.GetRequiredService<ILogger<NotificationSenderService>>());
                     });
                 })
                 .Build();

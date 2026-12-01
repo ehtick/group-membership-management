@@ -68,9 +68,12 @@ namespace WebApi.Controllers.v1.Settings
         {
             SettingKey.IsAutoApprovalForGroupBasedSyncsEnabled,
             SettingKey.IsAutoApprovalForRequestorIsOrgLeaderSyncsEnabled,
-            SettingKey.IsPerPartAutoApprovalEnabled
+            SettingKey.IsAutoApprovalForLeaderAssistantEnabled,
+            SettingKey.IsSensitiveAttributeScreeningEnabled,
+            SettingKey.IsSensitiveScreeningEnabledForOrgLeader,
+            SettingKey.IsSensitiveScreeningEnabledForLeaderAssistant,
+            SettingKey.IsSensitiveScreeningEnabledForConfiguredAttribute
         };
-
         private static readonly IReadOnlySet<SettingKey> GeneralSettingKeys = new HashSet<SettingKey>
         {
             SettingKey.CanReviewOwnSubmissions,
@@ -103,6 +106,10 @@ namespace WebApi.Controllers.v1.Settings
         [HttpGet("{settingKey}")]
         public async Task<IActionResult> GetSettingByKeyAsync(SettingKey settingKey)
         {
+            if (ConfiguredAttributeApprovalConfiguration.IsConfigurationKey(settingKey)
+                && !CanReadAutoApproverSettings())
+                return Forbid();
+
             if (AISettingKeys.Contains(settingKey) && !CanReadAISettings())
             {
                 return Forbid();
@@ -131,6 +138,8 @@ namespace WebApi.Controllers.v1.Settings
             {
                 var response = await _getAllSettingsRequestHandler.ExecuteAsync(new GetAllSettingsRequest());
                 var settings = response.Settings;
+                if (!CanReadAutoApproverSettings())
+                    settings = settings.Where(setting => !ConfiguredAttributeApprovalConfiguration.IsConfigurationKey(setting.SettingKey)).ToList();
                 if (!CanReadAISettings())
                 {
                     var canReadOnboardingAISettings = User.IsInRole(Models.Roles.AI_ONBOARDING_CHAT);
@@ -209,6 +218,10 @@ namespace WebApi.Controllers.v1.Settings
             return User.IsInRole(Models.Roles.AI_SETTINGS_ADMINISTRATOR)
                 || User.IsInRole(Models.Roles.AI_SETTINGS_READER);
         }
+
+        private bool CanReadAutoApproverSettings() =>
+            User.IsInRole(Models.Roles.AUTO_APPROVER_ADMINISTRATOR)
+            || User.IsInRole(Models.Roles.AUTO_APPROVER_READER);
 
         [Authorize()]
         [HttpGet("supportEmail")]
@@ -313,6 +326,11 @@ namespace WebApi.Controllers.v1.Settings
             if (!string.IsNullOrEmpty(config.Message) && config.Message.Length > AlertBannerMaxMessageLength)
             {
                 return $"Message must be {AlertBannerMaxMessageLength} characters or fewer.";
+            }
+
+            if (!string.IsNullOrEmpty(config.LinkText) && config.LinkText.Length > AlertBannerMaxMessageLength)
+            {
+                return $"Link text must be {AlertBannerMaxMessageLength} characters or fewer.";
             }
 
             if (config.StartDate >= config.EndDate)

@@ -7,7 +7,8 @@ Be aware that running this in VS Code doesn't work for some reason, it works bet
 You may have to open the created Azure AD app in your demo tenant and consent to the permissions!
 
 Basically, this script is designed to create an Azure AD app with the appropriate permissions in a given tenant
-(application permissions User.Read.All and GroupMember.Read.All) and write its credentials to a key vault in another tenant.
+(application permissions Application.Read.All, Group.Create, GroupMember.Read.All, Member.Read.Hidden and User.Read.All) and write its credentials to a key vault in another tenant.
+Application.Read.All allows GMM to read application registrations and service principals across the tenant.
 This should be able to work when the AD app and the target key vault are in the same tenant. Just pass the same tenant ID to both
 parameters.
 
@@ -27,6 +28,9 @@ Solution Abbreviation
 .PARAMETER EnvironmentAbbreviation
 Environment Abbreviation
 
+.PARAMETER EnableDemoAgentPermissions
+Include application permissions for demo agent creation. Disabled by default.
+
 .PARAMETER TenantIdToCreateAppIn
 Azure tenant id where the application is going to be created.
 
@@ -42,13 +46,15 @@ When re-running the script, this flag is used to indicate if we need to recreate
 
 .EXAMPLE
 # these are arbitrary guids and subscription names, you'll have to change them.
-Set-GraphCredentialsAzureADApplication	-SubscriptionName "<subscription-name>" `
-									-SolutionAbbreviation "<solution-abbreviation>" `
-									-EnvironmentAbbreviation "<environment-abbreviation>" `
-									-TenantIdToCreateAppIn "<app-tenant-id>" `
-									-TenantIdWithKeyVault "<keyvault-tenant-id>" `
-									-Clean $false `
-									-Verbose
+. .\Scripts\ApplicationSetupScripts\Set-GraphCredentialsAzureADApplication.ps1
+Set-GraphCredentialsAzureADApplication `
+	-SubscriptionName "<subscription-name>" `
+	-SolutionAbbreviation "<solution-abbreviation>" `
+	-EnvironmentAbbreviation "<environment-abbreviation>" `
+	-AppTenantId "<app-tenant-id>" `
+	-KeyVaultTenantId "<keyvault-tenant-id>" `
+	-Clean $false `
+	-Verbose
 #>
 
 function Set-GraphCredentialsAzureADApplication {
@@ -58,6 +64,7 @@ function Set-GraphCredentialsAzureADApplication {
 		[string] $SolutionAbbreviation,
 		[Parameter(Mandatory=$True)]
 		[string] $EnvironmentAbbreviation,
+		[switch] $EnableDemoAgentPermissions,
 		[Parameter(Mandatory=$True)]
 		[Guid] $AppTenantId,
 		[Parameter(Mandatory=$False)]
@@ -178,6 +185,7 @@ function Set-GraphCredentialsAzureADApplication {
 		Write-Host "Creating Azure AD app $graphAppDisplayName"
 
 		$appCreationParameters = New-GraphCredentialsValidationConfiguration -SolutionAbbreviation $SolutionAbbreviation `
+			-EnableDemoAgentPermissions:$EnableDemoAgentPermissions `
 			-EnvironmentAbbreviation $EnvironmentAbbreviation
 		
 		# Create application body for Microsoft Graph
@@ -204,6 +212,7 @@ function Set-GraphCredentialsAzureADApplication {
 
 		# Update with identifier URI
 		$updatedAppParameters = New-GraphCredentialsValidationConfiguration -SolutionAbbreviation $SolutionAbbreviation `
+			-EnableDemoAgentPermissions:$EnableDemoAgentPermissions `
 			-EnvironmentAbbreviation $EnvironmentAbbreviation `
 			-AppId $graphApp.AppId
 
@@ -218,6 +227,7 @@ function Set-GraphCredentialsAzureADApplication {
 		Write-Host "Checking if app needs update..."
 
 		$expectedAppConfig = New-GraphCredentialsValidationConfiguration -SolutionAbbreviation $SolutionAbbreviation `
+			-EnableDemoAgentPermissions:$EnableDemoAgentPermissions `
 			-EnvironmentAbbreviation $EnvironmentAbbreviation `
 			-AppId $graphApp.AppId
 
@@ -406,6 +416,7 @@ function New-GraphCredentialsValidationConfiguration {
 		
 		[Parameter(Mandatory = $true)]
 		[string] $EnvironmentAbbreviation,
+		[switch] $EnableDemoAgentPermissions,
 		
 		[AllowNull()]
 		[Parameter(Mandatory = $false)]
@@ -422,8 +433,29 @@ function New-GraphCredentialsValidationConfiguration {
 	# Get Microsoft Graph service principal to retrieve current permission IDs
 	$mgGraphServicePrincipal = Get-MgServicePrincipal -Filter "appId eq '00000003-0000-0000-c000-000000000000'"
 	
+	$applicationPermissionNames = @("Application.Read.All", "User.Read.All", "GroupMember.Read.All", "Member.Read.Hidden", "Group.Create")
+	if ($EnableDemoAgentPermissions) {
+		$applicationPermissionNames += @(
+			"User.ReadWrite.All",
+			"AgentIdentityBlueprint.Read.All",
+			"AgentIdentityBlueprint.Create",
+			"AgentIdentityBlueprintPrincipal.Read.All",
+			"AgentIdentityBlueprintPrincipal.Create",
+			"AgentIdentity.Create.All",
+			"AgentIdentity.Read.All"
+		)
+	}
+
+	foreach ($permissionName in $applicationPermissionNames) {
+		if (-not ($mgGraphServicePrincipal.AppRoles | Where-Object {
+			$_.Value -eq $permissionName -and $_.IsEnabled -and "Application" -in $_.AllowedMemberTypes
+		})) {
+			throw "Microsoft Graph application permission '$permissionName' is unavailable in this tenant."
+		}
+	}
+
 	$appPermissions = $mgGraphServicePrincipal.AppRoles `
-		| Where-Object { ($_.Value -eq "User.Read.All") -or ($_.Value -eq "GroupMember.Read.All") -or ($_.Value -eq "Member.Read.Hidden") } `
+		| Where-Object { $_.Value -in $applicationPermissionNames -and $_.IsEnabled -and "Application" -in $_.AllowedMemberTypes } `
 		| ForEach-Object { @{Id = $_.Id; Type = "Role" } }
 
 	$delegatedPermissions = $mgGraphServicePrincipal.Oauth2PermissionScopes `
@@ -466,7 +498,8 @@ function Test-GraphCredentialsApplication {
         [string] $SolutionAbbreviation,
         
         [Parameter(Mandatory = $true)]
-        [string] $EnvironmentAbbreviation
+        [string] $EnvironmentAbbreviation,
+        [switch] $EnableDemoAgentPermissions
     )
     
     $scriptsDirectory = Split-Path $PSScriptRoot -Parent
@@ -503,6 +536,7 @@ function Test-GraphCredentialsApplication {
     # Step 3: Validate configuration
     Write-Host "`n[3/3] Validating configuration..." -ForegroundColor Yellow
     $expectedAppConfig = New-GraphCredentialsValidationConfiguration -SolutionAbbreviation $SolutionAbbreviation `
+        -EnableDemoAgentPermissions:$EnableDemoAgentPermissions `
         -EnvironmentAbbreviation $EnvironmentAbbreviation `
         -AppId $graphApp.AppId
     

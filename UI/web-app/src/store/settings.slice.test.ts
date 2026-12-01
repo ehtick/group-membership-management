@@ -14,7 +14,11 @@ import settingsReducer, {
   selectIsDisclaimerEnabled,
   selectIsAutoApprovalForGroupBasedSyncsEnabled,
   selectIsAutoApprovalForRequestorIsOrgLeaderSyncsEnabled,
-  selectIsPerPartAutoApprovalEnabled,
+  selectIsAutoApprovalForLeaderAssistantEnabled,
+  selectIsSensitiveAttributeScreeningEnabled,
+  selectIsSensitiveScreeningEnabledForOrgLeader,
+  selectIsSensitiveScreeningEnabledForLeaderAssistant,
+  selectIsSensitiveScreeningEnabledForConfiguredAttribute,
   selectIsAITitleEnabled,
   selectCopilotSuggestedPrompts,
   selectAreSettingsLoaded,
@@ -186,9 +190,32 @@ describe('settings.slice — selectors', () => {
     expect(selectIsAutoApprovalForRequestorIsOrgLeaderSyncsEnabled(root)).toBe(true);
   });
 
-  it('selectIsPerPartAutoApprovalEnabled returns true', () => {
-    const root = buildRoot([makeSetting(SettingKey.IsPerPartAutoApprovalEnabled, 'true')]);
-    expect(selectIsPerPartAutoApprovalEnabled(root)).toBe(true);
+  it('selectIsAutoApprovalForLeaderAssistantEnabled returns true', () => {
+    const root = buildRoot([makeSetting(SettingKey.IsAutoApprovalForLeaderAssistantEnabled, 'true')]);
+    expect(selectIsAutoApprovalForLeaderAssistantEnabled(root)).toBe(true);
+  });
+
+  it('selectIsAutoApprovalForLeaderAssistantEnabled returns undefined when not set', () => {
+    expect(selectIsAutoApprovalForLeaderAssistantEnabled(buildRoot())).toBeUndefined();
+  });
+
+  it('selectIsSensitiveAttributeScreeningEnabled returns true', () => {
+    const root = buildRoot([makeSetting(SettingKey.IsSensitiveAttributeScreeningEnabled, 'true')]);
+    expect(selectIsSensitiveAttributeScreeningEnabled(root)).toBe(true);
+  });
+
+  it('selectIsSensitiveAttributeScreeningEnabled returns undefined when not set', () => {
+    expect(selectIsSensitiveAttributeScreeningEnabled(buildRoot())).toBeUndefined();
+  });
+
+  it('per-path screening selectors read their own keys and are undefined when not set', () => {
+    const root = buildRoot([
+      makeSetting(SettingKey.IsSensitiveScreeningEnabledForOrgLeader, 'true'),
+      makeSetting(SettingKey.IsSensitiveScreeningEnabledForConfiguredAttribute, 'false'),
+    ]);
+    expect(selectIsSensitiveScreeningEnabledForOrgLeader(root)).toBe(true);
+    expect(selectIsSensitiveScreeningEnabledForLeaderAssistant(root)).toBeUndefined();
+    expect(selectIsSensitiveScreeningEnabledForConfiguredAttribute(root)).toBe(false);
   });
 
   it('selectIsAITitleEnabled returns true', () => {

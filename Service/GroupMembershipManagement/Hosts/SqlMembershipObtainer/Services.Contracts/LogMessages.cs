@@ -110,14 +110,6 @@ namespace Hosts.SqlMembershipObtainer
             Message = "SqlMembershipObtainer service completed at: {CompletionTime}")]
         public static partial void ServiceCompleted(this ILogger logger, DateTime completionTime);
 
-        [LoggerMessage(EventId = 160065, Level = LogLevel.Information,
-            Message = "{TableName} exists")]
-        public static partial void TableNameExists(this ILogger logger, string tableName);
-
-        [LoggerMessage(EventId = 160066, Level = LogLevel.Information,
-            Message = "{TableName} does not exist")]
-        public static partial void TableNameDoesNotExist(this ILogger logger, string tableName);
-
         [LoggerMessage(EventId = 160067, Level = LogLevel.Information,
             Message = "Updating status of job {JobId} to Idle.")]
         public static partial void UpdatingJobStatusToIdle(this ILogger logger, Guid jobId);
@@ -130,14 +122,55 @@ namespace Hosts.SqlMembershipObtainer
             Message = "SqlMembershipObtainer failed the sync because {AffectedCount} HR row(s) in table {TableName} have a null/empty {ColumnName} for RunId: {RunId}, TargetOfficeGroupId: {TargetOfficeGroupId}. This indicates bad HR source data (null {ColumnName}), not a code defect. Correct the HR data and re-run.")]
         public static partial void NullHrColumnValuesDetected(this ILogger logger, int affectedCount, string tableName, string columnName, Guid? runId, Guid targetOfficeGroupId);
 
-        // ── DataFactoryService ──
+        [LoggerMessage(
+            EventId = 160072,
+            Level = LogLevel.Information,
+            Message =
+                "SQL membership evaluation completed for job {JobId}, sync run {SyncRunId}, " +
+                "source part {CurrentPart}, and ADF run {AdfRunId}. Selection: {IdentityTypes}; " +
+                "identity types referenced by the filter: {ReferencedIdentityTypes}; selected humans: {SelectedHumanCount}; " +
+                "emitted users: {EmittedUserCount}; emitted agents: {EmittedAgentCount}.")]
+        public static partial void MembershipEvaluationCompleted(
+            this ILogger logger,
+            Guid jobId,
+            Guid? syncRunId,
+            int currentPart,
+            Guid? adfRunId,
+            string identityTypes,
+            string referencedIdentityTypes,
+            int selectedHumanCount,
+            int emittedUserCount,
+            int emittedAgentCount);
 
-        [LoggerMessage(EventId = 160070, Level = LogLevel.Information,
-            Message = "Getting most recent ADF run id.")]
-        public static partial void GettingAdfRunId(this ILogger logger);
+        [LoggerMessage(
+            EventId = 160073,
+            Level = LogLevel.Error,
+            Message =
+                "SQL membership evaluation failed for job {JobId}, sync run {SyncRunId}, " +
+                "source part {CurrentPart}, and ADF run {AdfRunId}. Selection: {IdentityTypes}.")]
+        public static partial void MembershipEvaluationFailed(
+            this ILogger logger,
+            Guid jobId,
+            Guid? syncRunId,
+            int currentPart,
+            Guid? adfRunId,
+            string identityTypes,
+            Exception exception);
 
-        [LoggerMessage(EventId = 160071, Level = LogLevel.Warning,
-            Message = "No SqlMembershipObtainer pipeline run has been found")]
-        public static partial void NoPipelineRunFound(this ILogger logger);
+        [LoggerMessage(
+            EventId = 160074,
+            Level = LogLevel.Warning,
+            Message =
+                "SQL membership evaluation skipped {SkippedAgentRowCount} selected agent row(s) in table {TableName} " +
+                "for job {JobId}, sync run {SyncRunId}, source part {CurrentPart}, and ADF run {AdfRunId} " +
+                "because the AgentObjectId is all zeros or not a hyphenated GUID. The sync continued without those agents.")]
+        public static partial void InvalidAgentObjectIdsSkipped(
+            this ILogger logger,
+            int skippedAgentRowCount,
+            string tableName,
+            Guid jobId,
+            Guid? syncRunId,
+            int currentPart,
+            Guid? adfRunId);
     }
 }

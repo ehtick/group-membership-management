@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Models;
+using Models.AdfRunHistory;
 using Models.ServiceBus;
 using Moq;
 using Repositories.Contracts;
@@ -16,6 +17,7 @@ using Services.Tests.Helpers;
 using SqlMembershipObtainer.Entities;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -42,8 +44,7 @@ namespace Services.Tests
             var dryRunValue = new Mock<IDryRunValue>();
             var groupMembership = default(GroupMembership);
             var messages = new List<string>();
-            var dfRepository = new Mock<IDataFactoryRepository>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             blobStorageRepository.Setup(x => x.UploadFileAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Dictionary<string, string>>()))
                                     .Callback<string, string, Dictionary<string, string>>((path, content, metadata) =>
@@ -132,7 +133,7 @@ namespace Services.Tests
                                 NullLogger<SqlMembershipObtainerService>.Instance,
                                 new TelemetryClient(new TelemetryConfiguration()),
                                 new Mock<IDryRunValue>().Object,
-                                new Mock<IDataFactoryService>().Object);
+                                new Mock<IAdfRunHistoryRepository>().Object);
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid(), MembershipType = "GroupMembership" };
             syncJob.Group = new Group { SyncJobId = syncJob.Id, GroupId = Guid.NewGuid() };
@@ -162,7 +163,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -209,7 +210,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -255,7 +256,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -303,7 +304,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -351,7 +352,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -402,7 +403,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -453,7 +454,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -503,7 +504,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var syncJob = new SyncJob { Id = Guid.NewGuid(), RunId = Guid.NewGuid() };
             var groupId = Guid.NewGuid();
@@ -551,7 +552,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
             var groupMembership = default(GroupMembership);
 
             blobStorageRepository.Setup(x => x.UploadFileAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Dictionary<string, string>>()))
@@ -614,7 +615,7 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
             var groupMembership = default(GroupMembership);
 
             blobStorageRepository.Setup(x => x.UploadFileAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<Dictionary<string, string>>()))
@@ -663,7 +664,7 @@ namespace Services.Tests
         }
 
         [TestMethod]
-        public async Task GetTableNameAsync_ReturnsAdfRunIdGuid_WhenAdfReturnsValidGuid()
+        public async Task GetTableNameAsync_ReturnsAdfRunIdAndTable()
         {
             var sqlMembershipRepository = new Mock<ISqlMembershipRepository>();
             var blobStorageRepository = new Mock<IBlobStorageRepository>();
@@ -673,19 +674,19 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var runId = Guid.NewGuid();
             var targetGroupId = Guid.NewGuid();
-            var adfRunIdString = "12345678-1234-1234-1234-123456789012";
-            var expectedTableName = adfRunIdString.Replace("-", "");
-            var expectedAdfRunGuid = Guid.Parse(adfRunIdString);
+            var expectedAdfRunGuid = Guid.Parse("12345678-1234-1234-1234-123456789012");
+            var expectedTableName = expectedAdfRunGuid.ToString("N");
 
-            dfService.Setup(x => x.GetMostRecentSucceededRunIdAsync(runId))
-                .ReturnsAsync(adfRunIdString);
-
-            sqlMembershipRepository.Setup(x => x.CheckIfTableExistsAsync(expectedTableName))
-                .ReturnsAsync(true);
+            dfService.Setup(x => x.GetLatestAdfRunAsync(runId.ToString("D")))
+                .ReturnsAsync(new AdfRunHistory
+                {
+                    AdfRunId = expectedAdfRunGuid,
+                    PublishedAtUtc = DateTime.UtcNow,
+                });
 
             var sqlMembershipObtainerService = new SqlMembershipObtainerService(
                                             sqlMembershipRepository.Object,
@@ -705,7 +706,7 @@ namespace Services.Tests
         }
 
         [TestMethod]
-        public async Task GetTableNameAsync_ReturnsNullAdfRunId_WhenAdfReturnsNonGuidString()
+        public async Task GetTableNameAsync_DerivesTableNameFromAdfRunId()
         {
             var sqlMembershipRepository = new Mock<ISqlMembershipRepository>();
             var blobStorageRepository = new Mock<IBlobStorageRepository>();
@@ -715,18 +716,19 @@ namespace Services.Tests
             var logger = NullLogger<SqlMembershipObtainerService>.Instance;
             var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
             var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
+            var dfService = new Mock<IAdfRunHistoryRepository>();
 
             var runId = Guid.NewGuid();
             var targetGroupId = Guid.NewGuid();
-            var adfRunIdString = "not-a-guid";
-            var expectedTableName = adfRunIdString.Replace("-", "");
+            var expectedAdfRunGuid = Guid.NewGuid();
+            var expectedTableName = expectedAdfRunGuid.ToString("N");
 
-            dfService.Setup(x => x.GetMostRecentSucceededRunIdAsync(runId))
-                .ReturnsAsync(adfRunIdString);
-
-            sqlMembershipRepository.Setup(x => x.CheckIfTableExistsAsync(expectedTableName))
-                .ReturnsAsync(true);
+            dfService.Setup(x => x.GetLatestAdfRunAsync(runId.ToString("D")))
+                .ReturnsAsync(new AdfRunHistory
+                {
+                    AdfRunId = expectedAdfRunGuid,
+                    PublishedAtUtc = DateTime.UtcNow,
+                });
 
             var sqlMembershipObtainerService = new SqlMembershipObtainerService(
                                             sqlMembershipRepository.Object,
@@ -742,50 +744,201 @@ namespace Services.Tests
 
             Assert.IsNotNull(result);
             Assert.AreEqual(expectedTableName, result.TableName);
-            Assert.IsNull(result.AdfRunId);
+            Assert.AreEqual(expectedAdfRunGuid, result.AdfRunId);
         }
 
         [TestMethod]
-        public async Task GetTableNameAsync_ReturnsEmptyTableName_WhenTableDoesNotExist()
+        public async Task GetTableNameAsync_Throws_WhenNoEligibleAdfRun()
         {
-            var sqlMembershipRepository = new Mock<ISqlMembershipRepository>();
-            var blobStorageRepository = new Mock<IBlobStorageRepository>();
-            var syncJobStatusService = new Mock<ISyncJobStatusService>();
+            var adfRunHistoryRepository = new Mock<IAdfRunHistoryRepository>();
             var groupsRepository = new Mock<IDatabaseGroupsRepository>();
             var channelsRepository = new Mock<IDatabaseChannelsRepository>();
-            var logger = NullLogger<SqlMembershipObtainerService>.Instance;
-            var telemetryClient = new TelemetryClient(new TelemetryConfiguration());
-            var dryRunValue = new Mock<IDryRunValue>();
-            var dfService = new Mock<IDataFactoryService>();
-
             var runId = Guid.NewGuid();
-            var targetGroupId = Guid.NewGuid();
-            var adfRunIdString = "12345678-1234-1234-1234-123456789012";
-            var expectedTableName = adfRunIdString.Replace("-", "");
-            var expectedAdfRunGuid = Guid.Parse(adfRunIdString);
 
-            dfService.Setup(x => x.GetMostRecentSucceededRunIdAsync(runId))
-                .ReturnsAsync(adfRunIdString);
-
-            sqlMembershipRepository.Setup(x => x.CheckIfTableExistsAsync(expectedTableName))
-                .ReturnsAsync(false);
+            adfRunHistoryRepository.Setup(x => x.GetLatestAdfRunAsync(runId.ToString("D"), default))
+                .ReturnsAsync((AdfRunHistory?)null);
 
             var sqlMembershipObtainerService = new SqlMembershipObtainerService(
-                                            sqlMembershipRepository.Object,
-                                            blobStorageRepository.Object,
-                                            syncJobStatusService.Object,
+                                            new Mock<ISqlMembershipRepository>().Object,
+                                            new Mock<IBlobStorageRepository>().Object,
+                                            new Mock<ISyncJobStatusService>().Object,
                                             new MockDestinationResolver(groupsRepository.Object, channelsRepository.Object),
-                                            logger,
-                                            telemetryClient,
-                                            dryRunValue.Object,
-                                            dfService.Object);
+                                            NullLogger<SqlMembershipObtainerService>.Instance,
+                                            new TelemetryClient(new TelemetryConfiguration()),
+                                            new Mock<IDryRunValue>().Object,
+                                            adfRunHistoryRepository.Object);
 
-            var result = await sqlMembershipObtainerService.GetTableNameAsync(runId, targetGroupId);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(
+                () => sqlMembershipObtainerService.GetTableNameAsync(runId, Guid.NewGuid()));
+        }
 
-            Assert.IsNotNull(result);
-            Assert.AreEqual("", result.TableName);
-            // AdfRunId is parsed from the ADF API response regardless of whether the table exists.
-            Assert.AreEqual(expectedAdfRunGuid, result.AdfRunId);
+        [TestMethod]
+        public async Task EvaluateMembershipAsync_ReturnsCompleteRepositoryResult()
+        {
+            var repository = new Mock<ISqlMembershipRepository>();
+            var request = new SqlMembershipEvaluationRequest(
+                managerEmployeeId: null,
+                depth: 0,
+                filter: "Department = 'Sales'",
+                IdentityTypeSet.All,
+                tableName: "run123");
+            var expected = new SqlMembershipEvaluationResult(
+                new[] { Guid.NewGuid() },
+                new[] { Guid.NewGuid() },
+                1,
+                new[] { IdentityType.Users });
+            repository.Setup(
+                    current => current.EvaluateMembershipAsync(request))
+                .ReturnsAsync(expected);
+
+            var service = CreateService(
+                repository,
+                new Mock<IBlobStorageRepository>());
+            var result = await service.EvaluateMembershipAsync(
+                request,
+                new SyncJob { RunId = Guid.NewGuid() },
+                Guid.NewGuid(),
+                currentPart: 1);
+
+            Assert.AreSame(expected, result);
+            repository.Verify(
+                current => current.EvaluateMembershipAsync(request),
+                Times.Once());
+        }
+
+        [TestMethod]
+        public async Task UploadMembershipEvaluationAsync_PublishesDistinctCanonicalUnion()
+        {
+            var blobStorageRepository = new Mock<IBlobStorageRepository>();
+            GroupMembership publishedMembership = null;
+            blobStorageRepository.Setup(
+                    repository => repository.UploadFileAsync(
+                        It.IsAny<string>(),
+                        It.IsAny<string>(),
+                        It.IsAny<Dictionary<string, string>>()))
+                .Callback<string, string, Dictionary<string, string>>(
+                    (_, content, _) =>
+                        publishedMembership =
+                            JsonSerializer.Deserialize<GroupMembership>(content))
+                .Returns(Task.CompletedTask);
+
+            var duplicateAcrossTypes =
+                Guid.Parse("00000000-0000-0000-0000-000000000002");
+            var first =
+                Guid.Parse("00000000-0000-0000-0000-000000000001");
+            var last =
+                Guid.Parse("00000000-0000-0000-0000-000000000003");
+            var evaluation = new SqlMembershipEvaluationResult(
+                new[] { last, duplicateAcrossTypes },
+                new[] { duplicateAcrossTypes, first },
+                selectedHumanCount: 2,
+                Array.Empty<IdentityType>());
+            var syncJob = new SyncJob
+            {
+                Id = Guid.NewGuid(),
+                RunId = Guid.NewGuid(),
+                MembershipType = "GroupMembership",
+            };
+            var groupId = Guid.NewGuid();
+            syncJob.Group = new Group
+            {
+                SyncJobId = syncJob.Id,
+                GroupId = groupId,
+            };
+
+            var service = CreateService(
+                new Mock<ISqlMembershipRepository>(),
+                blobStorageRepository);
+            await service.UploadMembershipEvaluationAsync(
+                evaluation,
+                syncJob,
+                groupId,
+                currentPart: 1,
+                exclusionary: true);
+
+            Assert.IsNotNull(publishedMembership);
+            CollectionAssert.AreEqual(
+                new[] { first, duplicateAcrossTypes, last },
+                publishedMembership.SourceMembers
+                    .Select(member => member.ObjectId)
+                    .ToArray());
+            Assert.IsTrue(publishedMembership.Exclusionary);
+        }
+
+        [TestMethod]
+        public async Task UploadMembershipEvaluationAsync_WritesTheSameFileAsTheProfileUpload()
+        {
+            var uploadedContents = new List<string>();
+            var blobStorageRepository = new Mock<IBlobStorageRepository>();
+            blobStorageRepository.Setup(
+                    repository => repository.UploadFileAsync(
+                        It.IsAny<string>(),
+                        It.IsAny<string>(),
+                        It.IsAny<Dictionary<string, string>>()))
+                .Callback<string, string, Dictionary<string, string>>(
+                    (_, content, _) => uploadedContents.Add(content))
+                .Returns(Task.CompletedTask);
+            var service = CreateService(
+                new Mock<ISqlMembershipRepository>(),
+                blobStorageRepository);
+            var syncJob = new SyncJob
+            {
+                Id = Guid.NewGuid(),
+                RunId = Guid.NewGuid(),
+                MembershipType = "GroupMembership",
+                Query = """[{"type":"SqlMembership","source":{"filter":"Department = 'Sales'"}}]""",
+            };
+            var groupId = Guid.NewGuid();
+            var userObjectIds = new HashSet<Guid>(_conformanceCorpus.Select(Guid.Parse));
+            var agentObjectIds = new HashSet<Guid>
+            {
+                Guid.Parse("11111111-2222-3333-4444-555555555555"),
+                userObjectIds.First(objectId => objectId != Guid.Empty),
+            };
+            var selections = new[]
+            {
+                (Users: userObjectIds, Agents: new HashSet<Guid>()),
+                (Users: userObjectIds, Agents: agentObjectIds),
+                (Users: new HashSet<Guid>(), Agents: agentObjectIds),
+            };
+
+            foreach (var (users, agents) in selections)
+            {
+                uploadedContents.Clear();
+                var evaluation = new SqlMembershipEvaluationResult(
+                    users,
+                    agents,
+                    selectedHumanCount: users.Count,
+                    Array.Empty<IdentityType>());
+                var profiles = users
+                    .Concat(agents)
+                    .Distinct()
+                    .Select(objectId => new GraphProfileInformation { Id = objectId.ToString("D") })
+                    .ToList();
+
+                await service.UploadMembershipEvaluationAsync(evaluation, syncJob, groupId, currentPart: 1, exclusionary: true);
+                await service.UploadMembershipFileAsync(profiles, syncJob, groupId, currentPart: 1, exclusionary: true);
+
+                Assert.AreEqual(2, uploadedContents.Count);
+                Assert.AreEqual(uploadedContents[1], uploadedContents[0]);
+            }
+        }
+
+        private static SqlMembershipObtainerService CreateService(
+            Mock<ISqlMembershipRepository> repository,
+            Mock<IBlobStorageRepository> blobStorageRepository)
+        {
+            return new SqlMembershipObtainerService(
+                repository.Object,
+                blobStorageRepository.Object,
+                new Mock<ISyncJobStatusService>().Object,
+                new MockDestinationResolver(
+                    new Mock<IDatabaseGroupsRepository>().Object,
+                    new Mock<IDatabaseChannelsRepository>().Object),
+                NullLogger<SqlMembershipObtainerService>.Instance,
+                new TelemetryClient(new TelemetryConfiguration()),
+                new Mock<IDryRunValue>().Object,
+                new Mock<IAdfRunHistoryRepository>().Object);
         }
     }
 }

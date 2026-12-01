@@ -1,6 +1,9 @@
 @description('Name of Azure Data Factory')
 param factoryName string
 
+@description('When enabled, connect this ADF instance through the shared SQL failover-group listener.')
+param enableMultiRegion bool = false
+
 @description('Resource name suffix')
 param resourceSuffix string
 
@@ -45,9 +48,18 @@ param enableFunctionAuthentication bool = false
 @description('Maximum number of users whose ManagerId is missing from the extract before PopulateDestinationPipeline fails.')
 param maxInvalidUserCount int = 25
 
-@description('Number of most recent tables to retain in each of the users and mappings schemas. Cleanup of older tables is attempted after all non-cleanup activities succeed.')
+@description('Number of most recent tables to retain in each of the users, mappings and agents schemas. Cleanup of older users and mappings tables is attempted after all non-cleanup activities succeed, and of older agents tables after the agents load completes.')
 @minValue(2)
 param tablesToRetain int = 30
+
+@description('Number of days of AdfRunHistory rows to retain. When no rows fall inside this window, the most recent runHistoryMinimumRowsToRetain rows are kept instead.')
+param runHistoryRetentionDays int = 30
+
+@description('Number of most recent AdfRunHistory rows to retain when no rows fall inside the retention window.')
+param runHistoryMinimumRowsToRetain int = 10
+
+@description('Resource ID of the Log Analytics workspace that receives ADF diagnostics.')
+param logAnalyticsWorkspaceId string
 
 var dataFactoryName = factoryName
 var azureBlobStorageLinkedService = 'AzureBlobStorage_${resourceSuffix}'
@@ -64,16 +76,21 @@ var memberIdsDataSet = 'MemberIds_${resourceSuffix}'
 var memberHRDataDataSet = 'MemberHRData_${resourceSuffix}'
 var populateMappingsTableDataFlow = 'PopulateMappingsTableDataFlow_${resourceSuffix}'
 var populateDestinationDataFlow = 'PopulateDestinationDataFlow_${resourceSuffix}'
+var failoverGroupName = '${sqlServerName}-fog'
+var sqlServerHostName = enableMultiRegion ? failoverGroupName : sqlServerName
 
 var tableCleanupScriptTemplate = 'DECLARE @SchemaName NVARCHAR(128);\nDECLARE @TableName NVARCHAR(128);\nDECLARE @SQL NVARCHAR(MAX);\n\nDECLARE table_cursor CURSOR FOR\nSELECT s.[name], t.[name]\nFROM sys.tables AS t\nINNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id\nWHERE s.name = \'__SCHEMA__\'\nAND t.[name] NOT IN (\n    SELECT TOP (${tablesToRetain}) t.[name]\n    FROM sys.tables AS t\n    INNER JOIN sys.schemas AS s ON t.schema_id = s.schema_id\n    WHERE s.name = \'__SCHEMA__\'\n    ORDER BY t.create_date DESC\n);\n\nOPEN table_cursor;\nFETCH NEXT FROM table_cursor INTO @SchemaName, @TableName;\n\nWHILE @@FETCH_STATUS = 0\nBEGIN\n    BEGIN TRY\n        SET @SQL = N\'DROP TABLE \' + QUOTENAME(@SchemaName) + \'.\' + QUOTENAME(@TableName);\n        EXEC sp_executesql @SQL;\n    END TRY\n    BEGIN CATCH\n        PRINT \'Error dropping \' + @TableName + \': \' + ERROR_MESSAGE();\n    END CATCH\n    FETCH NEXT FROM table_cursor INTO @SchemaName, @TableName;\nEND;\n\nCLOSE table_cursor;\nDEALLOCATE table_cursor;'
 var cleanUpUsersTablesScript = replace(tableCleanupScriptTemplate, '__SCHEMA__', 'users')
 var cleanUpMappingsTablesScript = replace(tableCleanupScriptTemplate, '__SCHEMA__', 'mappings')
+var cleanUpAgentsTablesScript = replace(tableCleanupScriptTemplate, '__SCHEMA__', 'agents')
+var cleanUpRunHistoryScript = 'DECLARE @Cutoff DATETIME = DATEADD(DAY, -${runHistoryRetentionDays}, GETUTCDATE());\n\nIF EXISTS (SELECT 1 FROM [dbo].[AdfRunHistory] WHERE [DateCreated] >= @Cutoff)\nBEGIN\n    DELETE FROM [dbo].[AdfRunHistory] WHERE [DateCreated] < @Cutoff;\nEND\nELSE\nBEGIN\n    DELETE FROM [dbo].[AdfRunHistory]\n    WHERE [AdfRunId] NOT IN (\n        SELECT TOP (${runHistoryMinimumRowsToRetain}) [AdfRunId]\n        FROM [dbo].[AdfRunHistory]\n        ORDER BY [DateCreated] DESC, [AdfRunId] DESC\n    );\nEND;'
 
 resource dataFactory 'Microsoft.DataFactory/factories@2018-06-01' = {
   name: dataFactoryName
   identity: {
     type: 'SystemAssigned'
   }
+
   properties: {
     globalParameters: {
       environment: {
@@ -83,6 +100,29 @@ resource dataFactory 'Microsoft.DataFactory/factories@2018-06-01' = {
     }
   }
   location: location
+}
+
+resource diagnosticSettings 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  scope: dataFactory
+  name: 'diagnosticSettings'
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [
+      {
+        category: 'PipelineRuns'
+        enabled: true
+      }
+      {
+        category: 'ActivityRuns'
+        enabled: true
+      }
+      {
+        category: 'TriggerRuns'
+        enabled: true
+      }
+    ]
+  }
 }
 
 resource linkedService_AzureBlobStorage 'Microsoft.DataFactory/factories/linkedServices@2018-06-01' = {
@@ -105,7 +145,7 @@ resource linkedService_DestinationDatabase 'Microsoft.DataFactory/factories/link
     annotations: []
     type: 'AzureSqlDatabase'
     typeProperties: {
-      connectionString: 'Integrated Security=False;Encrypt=True;Connection Timeout=90;Data Source=${sqlServerName}.database.windows.net;Initial Catalog=${sqlDatabaseName}'
+      connectionString: 'Integrated Security=False;Encrypt=True;Connection Timeout=90;Data Source=${sqlServerHostName}.database.windows.net;Initial Catalog=${sqlDatabaseName}'
     }
   }
 }
@@ -484,7 +524,7 @@ resource Pipeline_PopulateDestinationPipeline 'Microsoft.DataFactory/factories/p
             {
               type: 'Query'
               text: {
-                value: '@concat(\'CREATE TABLE agents.[\',replace(pipeline().RunId,\'-\',\'\'),\'] (AgentObjectId nvarchar(36) NOT NULL, ManagerId int NOT NULL, BlueprintId nvarchar(200) NULL, AccountEnabled bit NOT NULL)\')'
+                value: '@concat(\'CREATE TABLE agents.[\',replace(pipeline().RunId,\'-\',\'\'),\'] (AgentObjectId nvarchar(36) NOT NULL, AgentManagerId int NULL, Blueprint_Code nvarchar(200) NULL, AgentAccountEnabled bit NOT NULL)\')'
                 type: 'Expression'
               }
             }
@@ -520,7 +560,14 @@ resource Pipeline_PopulateDestinationPipeline 'Microsoft.DataFactory/factories/p
             {
               type: 'Query'
               text: {
-                value: '@concat(\'CREATE CLUSTERED INDEX IDX_Agents_ManagerId ON agents.[\',replace(pipeline().RunId,\'-\',\'\'),\'](ManagerId)\')'
+                value: '@concat(\'CREATE CLUSTERED INDEX IDX_Agents_AgentManagerId ON agents.[\',replace(pipeline().RunId,\'-\',\'\'),\'](AgentManagerId)\')'
+                type: 'Expression'
+              }
+            }
+            {
+              type: 'Query'
+              text: {
+                value: '@concat(\'CREATE NONCLUSTERED INDEX IDX_Agents_AgentObjectId ON agents.[\',replace(pipeline().RunId,\'-\',\'\'),\'](AgentObjectId)\')'
                 type: 'Expression'
               }
             }
@@ -534,6 +581,12 @@ resource Pipeline_PopulateDestinationPipeline 'Microsoft.DataFactory/factories/p
         dependsOn: [
           {
             activity: 'Create Agents Index'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+          {
+            activity: 'PopulateMappingsTableDataFlow'
             dependencyConditions: [
               'Succeeded'
             ]
@@ -810,6 +863,126 @@ resource Pipeline_PopulateDestinationPipeline 'Microsoft.DataFactory/factories/p
             }
           ]
           scriptBlockExecutionTimeout: '02:00:00'
+        }
+      }
+      {
+        name: 'Clean Up Old Agents Tables'
+        type: 'Script'
+        dependsOn: [
+          {
+            activity: 'Gate AgentReader Terminal Status'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+        ]
+        policy: {
+          timeout: '0.12:00:00'
+          retry: 0
+          retryIntervalInSeconds: 30
+          secureOutput: false
+          secureInput: false
+        }
+        userProperties: []
+        linkedServiceName: {
+          referenceName: destinationDatabaseLinkedService
+          type: 'LinkedServiceReference'
+        }
+        typeProperties: {
+          scripts: [
+            {
+              type: 'NonQuery'
+              text: cleanUpAgentsTablesScript
+            }
+          ]
+          scriptBlockExecutionTimeout: '02:00:00'
+        }
+      }
+      {
+        name: 'Record ADF Run History'
+        type: 'Script'
+        dependsOn: [
+          {
+            activity: 'Calculate Height'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+          {
+            activity: 'PopulateMappingsTableDataFlow'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+          {
+            activity: 'Create Agents Index'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+          {
+            activity: 'Gate AgentReader Terminal Status'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+        ]
+        policy: {
+          timeout: '0.12:00:00'
+          retry: 0
+          retryIntervalInSeconds: 30
+          secureOutput: false
+          secureInput: false
+        }
+        userProperties: []
+        linkedServiceName: {
+          referenceName: destinationDatabaseLinkedService
+          type: 'LinkedServiceReference'
+        }
+        typeProperties: {
+          scripts: [
+            {
+              type: 'NonQuery'
+              text: {
+                value: '@concat(\'IF NOT EXISTS (SELECT 1 FROM [dbo].[AdfRunHistory] WHERE [AdfRunId] = \'\'\',pipeline().RunId,\'\'\') INSERT INTO [dbo].[AdfRunHistory] ([AdfRunId], [DateCreated]) VALUES (\'\'\',pipeline().RunId,\'\'\', SYSUTCDATETIME())\')'
+                type: 'Expression'
+              }
+            }
+          ]
+          scriptBlockExecutionTimeout: '00:10:00'
+        }
+      }
+      {
+        name: 'Clean Up Old Run History'
+        type: 'Script'
+        dependsOn: [
+          {
+            activity: 'Record ADF Run History'
+            dependencyConditions: [
+              'Succeeded'
+            ]
+          }
+        ]
+        policy: {
+          timeout: '0.12:00:00'
+          retry: 0
+          retryIntervalInSeconds: 30
+          secureOutput: false
+          secureInput: false
+        }
+        userProperties: []
+        linkedServiceName: {
+          referenceName: destinationDatabaseLinkedService
+          type: 'LinkedServiceReference'
+        }
+        typeProperties: {
+          scripts: [
+            {
+              type: 'NonQuery'
+              text: cleanUpRunHistoryScript
+            }
+          ]
+          scriptBlockExecutionTimeout: '00:10:00'
         }
       }
     ]

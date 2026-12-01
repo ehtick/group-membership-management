@@ -73,9 +73,14 @@ describe('processJob', () => {
     expect(job.actionRequired).toBe(ActionRequired.NotOwnerOfDestinationGroup);
   });
 
-  it('sets actionRequired for SecurityGroupNotFound', () => {
-    const job = processJob(makeJob(SyncStatus.SecurityGroupNotFound));
-    expect(job.actionRequired).toBe(ActionRequired.SecurityGroupNotFound);
+  it('sets actionRequired for SourceGroupNotFound', () => {
+    const job = processJob(makeJob(SyncStatus.SourceGroupNotFound));
+    expect(job.actionRequired).toBe(ActionRequired.SourceGroupNotFound);
+  });
+
+  it('sets actionRequired for ManagerNotFound', () => {
+    const job = processJob(makeJob(SyncStatus.ManagerNotFound));
+    expect(job.actionRequired).toBe(ActionRequired.ManagerNotFound);
   });
 
   it('sets actionRequired for PendingReview', () => {
@@ -171,8 +176,13 @@ describe('getStatusDisplayText', () => {
     expect(result).toBeDefined();
   });
 
-  it('returns specific text for SecurityGroupNotFound', () => {
-    const result = getStatusDisplayText(RunHistoryStatus.SecurityGroupNotFound);
+  it('returns specific text for SourceGroupNotFound', () => {
+    const result = getStatusDisplayText(RunHistoryStatus.SourceGroupNotFound);
+    expect(result).toBeDefined();
+  });
+
+  it('returns specific text for ManagerNotFound', () => {
+    const result = getStatusDisplayText(RunHistoryStatus.ManagerNotFound);
     expect(result).toBeDefined();
   });
 

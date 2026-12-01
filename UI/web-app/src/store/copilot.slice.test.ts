@@ -22,6 +22,8 @@ import copilotReducer, {
 import { sendCopilotMessage } from './copilot.api';
 import { IChatMessage } from '../components/CopilotPanel/CopilotPanel.types';
 import { ISourcePart } from '../models/ISourcePart';
+import { HRSourcePart } from '../models/HRSourcePart';
+import { GroupMembershipSourcePart } from '../models/GroupMembershipSourcePart';
 import { SourcePartType } from '../models/SourcePartType';
 import { RootState } from './store';
 
@@ -141,6 +143,24 @@ describe('copilot.slice', () => {
   });
 
   describe('extraReducers (sendCopilotMessage)', () => {
+    it('ignores responses and failures from requests superseded by New chat', () => {
+      const request = { message: 'What is my current membership?', purpose: 'membershipSummary' as const };
+      const oldPending = copilotReducer(initialState, sendCopilotMessage.pending('old', request));
+      const reset = copilotReducer(oldPending, clearMessages());
+      expect(reset.isLoading).toBe(false);
+      expect(reset.currentRequestId).toBeUndefined();
+      const newPending = copilotReducer(reset, sendCopilotMessage.pending('new', request));
+      const payload = { message: mockAssistantMessage, sourceParts: [], useOrgStructure: false, appliedOperations: [] };
+      const afterOldSuccess = copilotReducer(newPending, sendCopilotMessage.fulfilled(payload, 'old', request));
+      expect(afterOldSuccess).toEqual(newPending);
+      const afterOldFailure = copilotReducer(newPending, sendCopilotMessage.rejected(new Error('Old error'), 'old', request));
+      expect(afterOldFailure).toEqual(newPending);
+      const completed = copilotReducer(newPending, sendCopilotMessage.fulfilled(payload, 'new', request));
+      expect(completed.messages).toEqual([mockAssistantMessage]);
+      expect(completed.isLoading).toBe(false);
+      expect(completed.currentRequestId).toBeUndefined();
+    });
+
     it('pending should set isLoading and clear error', () => {
       const stateWithError = { ...initialState, error: 'old' };
       const state = copilotReducer(stateWithError, { type: sendCopilotMessage.pending.type });
@@ -368,6 +388,120 @@ describe('copilot.slice', () => {
 
       expect(merged.every(p => p.isNew === false)).toBe(true);
       expect(merged.map(p => p.id)).toEqual(['b', 'a']); // resulting order is authoritative
+    });
+
+    it('preserves the exact SQL identity selection while applying a refined filter', () => {
+      const existing = [hr('a', "users.EmployeeType_Code = 'FTE'", {
+        query: {
+          type: SourcePartType.HR,
+          source: { filter: "users.EmployeeType_Code = 'FTE'" },
+          exclusionary: false,
+          identityTypes: ['agents', 'users'],
+        },
+      })];
+      const resulting = [hr('a', "users.EmployeeType_Code IN ('FTE', 'Vendor')")];
+
+      const merged = mergeResultingParts(existing, resulting);
+
+      const mergedQuery = merged[0].query as HRSourcePart;
+      expect(mergedQuery.source.filter).toBe("users.EmployeeType_Code IN ('FTE', 'Vendor')");
+      expect(mergedQuery.identityTypes).toEqual(['agents', 'users']);
+    });
+
+    it('matches a part whose ID comes back in different letter case and keeps the existing ID', () => {
+      const existingId = '3f2a9c1e-7b4d-4e8a-9f10-2c6b8d4e5a71';
+      const existing = [hr(existingId, "users.EmployeeType_Code = 'FTE'", {
+        isExpanded: true,
+        query: {
+          type: SourcePartType.HR,
+          source: { filter: "users.EmployeeType_Code = 'FTE'" },
+          exclusionary: false,
+          identityTypes: ['users', 'agents'],
+        },
+      })];
+      const resulting = [hr(existingId.toUpperCase(), "users.EmployeeType_Code IN ('FTE', 'Vendor')", { isNew: true })];
+
+      const merged = mergeResultingParts(existing, resulting);
+
+      expect(merged[0].id).toBe(existingId);
+      expect(merged[0].isNew).toBe(false);
+      expect(merged[0].isExpanded).toBe(true);
+      expect((merged[0].query as HRSourcePart).identityTypes).toEqual(['users', 'agents']);
+    });
+
+    it('does not synthesize identityTypes for a matched legacy SQL part', () => {
+      const existing = [hr('a', "users.EmployeeType_Code = 'FTE'")];
+      const resulting = [hr('a', "users.EmployeeType_Code IN ('FTE', 'Vendor')", {
+        query: {
+          type: SourcePartType.HR,
+          source: { filter: "users.EmployeeType_Code IN ('FTE', 'Vendor')" },
+          exclusionary: false,
+          identityTypes: ['users'],
+        },
+      })];
+
+      const merged = mergeResultingParts(existing, resulting);
+
+      expect(merged[0].query).not.toHaveProperty('identityTypes');
+    });
+
+    it('preserves the exact group identity selection on a matched Copilot rewrite', () => {
+      const existing: ISourcePart[] = [{
+        id: 'group-a',
+        title: 'Original group',
+        query: {
+          type: SourcePartType.GroupMembership,
+          source: '11111111-1111-4111-8111-111111111111',
+          exclusionary: false,
+          identityTypes: ['agents', 'users'],
+        },
+        isNew: false,
+        isExpanded: true,
+      }];
+      const resulting: ISourcePart[] = [{
+        id: 'GROUP-A',
+        title: 'Renamed group',
+        query: {
+          type: SourcePartType.GroupMembership,
+          source: '11111111-1111-4111-8111-111111111111',
+          exclusionary: false,
+        },
+        isNew: true,
+        isExpanded: false,
+      }];
+
+      const merged = mergeResultingParts(existing, resulting);
+
+      expect(merged[0].id).toBe('group-a');
+      expect(merged[0].title).toBe('Renamed group');
+      expect((merged[0].query as GroupMembershipSourcePart).identityTypes).toEqual(['agents', 'users']);
+    });
+
+    it('does not synthesize identityTypes for a matched legacy group part', () => {
+      const existing: ISourcePart[] = [{
+        id: 'group-a',
+        title: 'Original group',
+        query: {
+          type: SourcePartType.GroupMembership,
+          source: '11111111-1111-4111-8111-111111111111',
+          exclusionary: false,
+        },
+        isNew: false,
+        isExpanded: false,
+      }];
+      const resulting: ISourcePart[] = [{
+        ...existing[0],
+        query: {
+          type: SourcePartType.GroupMembership,
+          source: '11111111-1111-4111-8111-111111111111',
+          exclusionary: false,
+          identityTypes: ['users'],
+        },
+      }];
+
+      const merged = mergeResultingParts(existing, resulting);
+
+      expect(merged[0].query).not.toHaveProperty('identityTypes');
     });
 
     it('carries forward a resolved org leader when the refined part comes back without one', () => {

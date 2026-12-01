@@ -97,6 +97,56 @@ The deploying user must have one of the following Microsoft Entra ID roles:
 
 ---
 
+### Permissions Granted by the Deployment Script
+
+This section documents the Microsoft Entra ID permissions the deployment script grants on your behalf, so you know exactly what is being created in your directory. It is the counterpart to [Required Permissions](#required-permissions) above: those are the permissions *you* need, these are the permissions the script *assigns*.
+
+When `skipPrivilegedDirectoryActions` is `true`, none of the directory-side grants below are performed — the script prints the equivalent manual instructions instead, and you must perform them yourself.
+
+#### App Registrations and Their API Permissions
+
+The script creates the following app registrations and requests these Microsoft Graph permissions on each.
+
+| Application | Permission | Type | Admin consent required |
+|-------------|-----------|------|------------------------|
+| `<solutionAbbreviation>-Graph-<environmentAbbreviation>` | `Application.Read.All` | Application | Yes |
+| | `Group.Create` | Application | Yes |
+| | `GroupMember.Read.All` | Application | Yes |
+| | `Member.Read.Hidden` | Application | Yes |
+| | `User.Read.All` | Application | Yes |
+| | `ChannelMember.ReadWrite.All` | Delegated | Yes |
+| | `Mail.Send` | Delegated | No |
+| `<solutionAbbreviation>-TeamsChannel-<environmentAbbreviation>` | `ChannelMember.ReadWrite.All` | Delegated | Yes |
+| | `Channel.ReadBasic.All` | Delegated | Yes |
+| `<solutionAbbreviation>-webapi-<environmentAbbreviation>` | `User.Read` | Delegated | No |
+| `<solutionAbbreviation>-ui-<environmentAbbreviation>` | `User.Read` | Delegated | No |
+| | `User.ReadBasic.All` | Delegated | No |
+| `<solutionAbbreviation>-FunctionAuth-<environmentAbbreviation>` | None | — | No |
+
+Notes:
+
+- The **Graph** application is the only one granted Microsoft Graph *application* permissions. These always require admin consent, which is why a directory role of Global Administrator or Privileged Role Administrator is required.
+- The supported application-role baseline is `Application.Read.All`, `Group.Create`, `GroupMember.Read.All`, `Member.Read.Hidden`, and `User.Read.All`. GMM's read-only group-source classification probe was verified with this combined set; testing did not isolate which individual role authorizes the lookup.
+- `Application.Read.All` permits GMM to read application registrations and service principals across the tenant.
+- GMM is **not** granted a tenant-wide group write permission. Membership changes are authorized by GMM being added as an **owner** of each destination group, not by `GroupMember.ReadWrite.All`. `Group.Create` only allows GMM to create new groups, which the create-group feature requires.
+- The **WebApi** application additionally exposes a `user_impersonation` scope and pre-authorizes the UI application to call it, so end users are never prompted to consent.
+- The **FunctionAuth** application exposes only a `client_impersonation` scope; it requests no Microsoft Graph permissions.
+- The script does not grant admin consent silently. After deployment it prints a consent URL for each application that needs it — see [Post Deployment](#post-deployment).
+
+#### Managed Identity Permissions
+
+When `authenticationType` is `UserAssignedManagedIdentity`, the script assigns these Microsoft Graph **application** permissions to the user-assigned managed identity `<solutionAbbreviation>-identity-<environmentAbbreviation>-Graph`:
+
+- `Application.Read.All`
+- `Group.Create`
+- `GroupMember.Read.All`
+- `Member.Read.Hidden`
+- `User.Read.All`
+
+These replace the need for a client secret on the Graph application. They require admin consent.
+
+---
+
 ### Pre-Deployment Setup
 
 #### Create a SQL Administrators Security Group
@@ -113,6 +163,23 @@ Before deploying GMM, you must create a Microsoft Entra ID security group that w
 8. After creation, open the group and copy the **Object ID** - you will need this for the `sqlAdministratorsGroupId` parameter.
 
 > **Note:** The deploying user should be a member of this group to ensure they can access the SQL databases during and after deployment.
+
+#### Create an AKS Administrators Security Group
+
+Only required if you are deploying the optional AKS cluster (`deployAks` set to `true`). Skip this if you are not.
+
+Members of this group become **Kubernetes cluster administrators**. The cluster has local (non-Entra) accounts disabled, so this group is the only way in — if it is empty or wrong, nobody can administer the cluster.
+
+1. Navigate to the [Azure Portal](https://portal.azure.com) and go to **Microsoft Entra ID**.
+2. Click on **Groups** in the left menu.
+3. Click **+ New group**.
+4. Set **Group type** to **Security**.
+5. Enter a **Group name** (e.g., `GMM AKS Admins`).
+6. Add the users who should have cluster administrator access as **Members**.
+7. Click **Create**.
+8. After creation, open the group and copy the **Object ID** - you will need this for the `aksAdministratorsGroupId` parameter.
+
+You may reuse an existing group, including the SQL administrators group, by supplying its Object ID. The deployment will not choose one for you: `aksAdministratorsGroupId` has no default and the deployment fails without it.
 
 ---
 
@@ -205,6 +272,44 @@ This parameter specifies the Microsoft Entra ID security group that will be gran
 
 Members of this group will have full administrative privileges on the GMM SQL databases. The SQL Server's Microsoft Entra admin login label is derived automatically from this Object ID, so the group's display name does not need to be supplied. See [Create a SQL Administrators Security Group](#create-a-sql-administrators-security-group) for instructions on creating this group.
 
+#### `aksAdministratorsGroupId`
+
+Required only when `deployAks` is `true`. Specifies the Microsoft Entra ID security group whose members become Kubernetes cluster administrators.
+
+- `aksAdministratorsGroupId` - The Object ID of the security group
+
+The cluster runs with local accounts disabled, so every administrative login is authenticated through Microsoft Entra ID and authorized through this group. There is no default and no fallback to another group, so the deployment fails if it is not supplied. See [Create an AKS Administrators Security Group](#create-an-aks-administrators-security-group) for instructions on creating this group.
+
+When `deployAks` is `true`, the cluster also sends Container Insights data to the `<solution>-data-<env>` Log Analytics workspace: Kubernetes events, pod inventory and container CPU/memory from the workload namespace, plus container stdout/stderr from every non-system namespace (today that is only the workload namespace). App Insights records only what the Functions host logs after it starts. This covers what it misses: pods that crash before telemetry connects, OOMKills, restarts, scheduling failures, and autoscaler activity. Container environment variables are deliberately not collected, because the pods load secrets into their environment.
+
+#### WebApi Stop, Start and Reset for KEDA-autoscaled workloads
+
+The WebApi Stop, Start and Reset operations handle autoscaled AKS workloads without writing `spec.replicas`, which the HPA would immediately undo. The WebApi finds them from the KEDA ScaledObjects in the `gmm` namespace. Stop sets `autoscaling.keda.sh/paused-replicas: "0"` and requires `Paused=True`, no HPA that is still scaling (KEDA leaves a disabled one behind), zero desired replicas and no live pods for 90 seconds before it clears shared state. Pods in phase `Failed` or `Succeeded` are ignored. Its stop budget is the Deployment's `terminationGracePeriodSeconds` plus 240 seconds, with a bounded fallback when the field is absent.
+
+Start sets `autoscaling.keda.sh/paused` to `"false"` and removes `paused-replicas` (KEDA keeps reporting `Paused=True` when the annotations are merely removed). It requires `Ready=True`, `Paused=False`, one HPA owned by the ScaledObject with `ScalingActive=True` and every desired replica ready, then a 60-second window without restarts or crash loops. On failure it pauses the workload at zero again. Fixed workloads keep their replica-count path.
+
+`Azure Kubernetes Service RBAC Writer` does not cover custom resources, so `Set-WebAPIAccessRoles -DeployAks $true` assigns the WebApi `Azure Kubernetes Service RBAC Admin` on the `gmm` namespace instead, which does. A built-in role is used because a tenant has a limit on custom role definitions. RBAC Admin is broader than pausing ScaledObjects needs: it also covers every custom resource in the namespace, including delete, and Roles and RoleBindings there. AKS can narrow custom-resource access to `keda.sh` only with ABAC conditions, which are in preview. Re-run the post-deployment role assignments so the WebApi receives the role.
+
+#### `aksServices`
+
+Required when `deployAks` is `true`. The names of the GMM services that run on the AKS cluster, for example `["JobTrigger"]`. `deployAks` remains the on/off switch; `aksServices` decides which services it hosts. There is no default, so a deployment with `deployAks=true` fails before changing anything if the list is empty, contains a blank or whitespace-padded entry, names a service without a chart, or names a chart whose `gmm.microsoft.com/scaling` annotation is not `keda` or `fixed`.
+
+`Resolve-AksHostedServices` reads each chart's scaling annotation and orders the list with JobTrigger last, because JobTrigger dispatches work to the other services. Every step uses that one list: workload identities and federated credentials, SQL users, the function-app start skip, install and start. Workloads are installed at zero replicas, and the WebApi Start operation activates them.
+
+Each service gets its own workload identity (`<solution>-identity-<env>-aks-<Service>`). For a service whose chart declares `keda`, the cluster template also adds a federated credential for the `keda-operator` service account in `kube-system` to that identity, so KEDA reads the service's Service Bus and storage metrics as that identity, and `Set-AksRoleAssignments` also grants it Reader on the Service Bus namespace so KEDA can read subscription message counts.
+
+#### GroupMembershipObtainer on AKS
+
+List `GroupMembershipObtainer` in `aksServices` to run it on AKS; its App Service then stays stopped. Its chart is autoscaled (`gmm.microsoft.com/scaling: keda`) and renders its ScaledObject and TriggerAuthentication with the shared library's `gmm.keda.scaledObject` and `gmm.keda.triggerAuthentication`, configured through `autoscaling.pollingInterval`, `behavior`, `durableQueues` and `triggers`.
+
+Before deploying, an authorized role-assignment operator must run `Scripts/AKS/Set-AksRoleAssignments.ps1` (its `-AutoscaledServices` defaults to `GroupMembershipObtainer`). Besides the roles every AKS service receives, it grants GroupMembershipObtainer Blob Data Contributor on the account named by the `jobsStorageAccountName` secret, because the host storage grants do not cover membership blobs. Provision its SQL contained user using the identity's client ID, with `db_datareader` and `db_datawriter`, including the read endpoint.
+
+The chart installs at zero and paused: the ScaledObject carries `autoscaling.keda.sh/paused-replicas: "0"` and the Deployment renders `replicas: 0`, so the deployment never activates it and the WebApi Start operation lifts the pause. Do not set `replicaCount=1` or edit the HPA to start it. Once active, KEDA's HPA owns the replica count between 3 and 5 (the chart refuses other bounds, and a termination grace period other than 660 seconds). Three warm pods absorb short bursts; scale-up adds at most one pod every 30 seconds, and scale-in waits for a 600-second stabilization window and removes at most one pod every 900 seconds.
+
+The triggers are the incoming Service Bus subscription (`GroupMembership`) plus the Durable work-item queue and the four control queues. The HPA acts on the largest recommendation, not their sum. The targets (20 incoming parts, 10 work items, 20 messages per control queue) are calibration values, not certified capacity. The chart's `autoscaling-deployment.json` maps the required Helm values (`autoscaling.serviceBusNamespace` and `autoscaling.topicName`) to Key Vault secrets in the data vault. For controlled fixed-count maintenance, set integer `autoscaling.pausedReplicas` from 0 through 5 through Helm; for active operation leave it null.
+
+**Known limitation:** cached-delta retry after input cleanup, shared-source cache overwrites and independently selected cache and link pairs can produce an incorrect member set even when its count matches. Graceful shutdown and a passing deployment do not establish worker-loss membership safety.
+
 ---
 
 ### Deployment
@@ -273,6 +378,9 @@ The deployment script creates the following app registrations in Microsoft Entra
 - `<solution-abbreviation>-webapi-<environment-abbreviation>`
 - `<solution-abbreviation>-Graph-<environment-abbreviation>`
 - `<solution-abbreviation>-TeamsChannel-<environment-abbreviation>`
+- `<solution-abbreviation>-FunctionAuth-<environment-abbreviation>`
+
+For the exact permissions requested on each application, see [Permissions Granted by the Deployment Script](#permissions-granted-by-the-deployment-script).
 
 > **Note:** If you set `skipPrivilegedDirectoryActions` to `true`, you must create these app registrations manually before running the deployment script.
 

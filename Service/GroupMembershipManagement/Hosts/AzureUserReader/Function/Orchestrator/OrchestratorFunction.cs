@@ -4,6 +4,7 @@
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.DurableTask;
 using Models;
+using Services.Entities;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -37,6 +38,23 @@ namespace Hosts.AzureUserReader
 
                     var newUsers = await context.CallSubOrchestratorAsync<List<GraphProfileInformation>>(nameof(UserCreatorSubOrchestratorFunction), userCreatorRequest);
                     users.AddRange(newUsers);
+                }
+
+                if (request.AgentCount > 0)
+                {
+                    var demoAgentRequest = new DemoAgentRequest
+                    {
+                        AgentCount = request.AgentCount,
+                        MaxAgentsPerUser = request.MaxAgentsPerUser,
+                        TenantDomain = request.TenantInformation?.TenantDomain,
+                        Managers = users
+                    };
+
+                    var result = await context.CallSubOrchestratorAsync<DemoAgentWriterResult>(
+                        nameof(DemoAgentSubOrchestratorFunction), demoAgentRequest);
+                    if (result.Failed > 0)
+                        logger.DemoAgentProvisioningDegraded(result.Created, result.ManagersFixed,
+                            result.Failed - result.ManagerFailures, result.ManagerFailures);
                 }
 
                 if (users.Count > 0)

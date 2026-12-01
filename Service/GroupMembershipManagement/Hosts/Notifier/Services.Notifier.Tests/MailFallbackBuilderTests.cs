@@ -232,6 +232,7 @@ namespace Services.Notifier.Tests
         [TestMethod]
         [DataRow("SyncDisabledNoGroupEmailBody")]
         [DataRow("SyncDisabledNoSourceGroupEmailBody")]
+        [DataRow("SyncDisabledNoManagerEmailBody")]
         [DataRow("SyncDisabledNoOwnerEmailBody")]
         [DataRow("GuestUserFailureEmailBody")]
         [DataRow("NoDataEmailContent")]
@@ -496,6 +497,28 @@ namespace Services.Notifier.Tests
         }
 
         [TestMethod]
+        public async Task BuildSubmissionRejectedFallbackAsync_PreservesLineBreaksAndIndentationInRejectionReason()
+        {
+            const string reason =
+                "Rejecting out of caution.\r\n" +
+                "\r\n" +
+                "The justification needs 2 things:\r\n" +
+                "    1. what the membership is used for\r\n" +
+                "    2. what the membership should look like";
+
+            var email = MakeSubmissionRejectedEmail(reason: reason);
+            var html = await _builder.BuildSubmissionRejectedFallbackAsync(email, GroupName, GroupId, JobUrl, SentDate);
+
+            // Blank line between paragraphs survives as two consecutive breaks.
+            StringAssert.Contains(html, "Rejecting out of caution.<br><br>The justification needs 2 things:");
+            // Leading indentation survives as non-breaking spaces.
+            StringAssert.Contains(html, "<br>&nbsp;&nbsp;&nbsp;&nbsp;1. what the membership is used for");
+            StringAssert.Contains(html, "<br>&nbsp;&nbsp;&nbsp;&nbsp;2. what the membership should look like");
+            // Raw newlines must not leak into the HTML body of the feedback block.
+            Assert.IsFalse(html.Contains("caution.\r\n"), "Reviewer feedback must not carry raw newlines into the HTML");
+        }
+
+        [TestMethod]
         public async Task BuildSubmissionRejectedFallbackAsync_HtmlEncodesRejectionReason()
         {
             const string maliciousReason = "<img src=x onerror=alert(1)>";
@@ -598,7 +621,7 @@ namespace Services.Notifier.Tests
         [DataRow("CustomerPaused")]
         [DataRow("MembershipDataNotFound")]
         [DataRow("DestinationGroupNotFound")]
-        [DataRow("SecurityGroupNotFound")]
+        [DataRow("SourceGroupNotFound")]
         [DataRow("NotOwnerOfDestinationGroup")]
         [DataRow("SubmissionRejected")]
         [DataRow("GuestUsersCannotBeAddedToUnifiedGroup")]
@@ -786,7 +809,7 @@ namespace Services.Notifier.Tests
 
         [TestMethod]
         [DataRow("DestinationGroupNotFound",          "destination group not found")]
-        [DataRow("SecurityGroupNotFound",             "source group not found")]
+        [DataRow("SourceGroupNotFound",               "source group not found")]
         [DataRow("NotOwnerOfDestinationGroup",        "GMM is not an owner")]
         [DataRow("MembershipDataNotFound",            "membership rules returned no users")]
         [DataRow("GuestUsersCannotBeAddedToUnifiedGroup", "guest users not supported")]
@@ -869,7 +892,7 @@ namespace Services.Notifier.Tests
             };
         }
 
-        private static EmailMessage MakeFinalNoticeEmail(string priorStatus = "SecurityGroupNotFound")
+        private static EmailMessage MakeFinalNoticeEmail(string priorStatus = "SourceGroupNotFound")
         {
             return new EmailMessage
             {

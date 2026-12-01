@@ -214,14 +214,37 @@ export const selectIsAutoApprovalForRequestorIsOrgLeaderSyncsEnabled = (state: R
   return isAutoApprovalForRequestorIsOrgLeaderSyncsEnabledSetting ? isAutoApprovalForRequestorIsOrgLeaderSyncsEnabledSetting.settingValue === 'true' : undefined;
 }
 
-export const selectIsPerPartAutoApprovalEnabled = (state: RootState) => {
+export const selectIsAutoApprovalForLeaderAssistantEnabled = (state: RootState) => {
   const settingsArray = state.settings.settings;
   if (!settingsArray) {
     return undefined;
   }
-  const isPerPartAutoApprovalEnabledSetting = settingsArray.find((setting) => setting.settingKey === SettingKey.IsPerPartAutoApprovalEnabled);
-  return isPerPartAutoApprovalEnabledSetting ? isPerPartAutoApprovalEnabledSetting.settingValue === 'true' : undefined;
+  const isAutoApprovalForLeaderAssistantEnabledSetting = settingsArray.find((setting) => setting.settingKey === SettingKey.IsAutoApprovalForLeaderAssistantEnabled);
+  return isAutoApprovalForLeaderAssistantEnabledSetting ? isAutoApprovalForLeaderAssistantEnabledSetting.settingValue === 'true' : undefined;
 }
+
+export const selectIsSensitiveAttributeScreeningEnabled = (state: RootState) => {
+  const settingsArray = state.settings.settings;
+  if (!settingsArray) {
+    return undefined;
+  }
+  const isSensitiveAttributeScreeningEnabledSetting = settingsArray.find((setting) => setting.settingKey === SettingKey.IsSensitiveAttributeScreeningEnabled);
+  return isSensitiveAttributeScreeningEnabledSetting ? isSensitiveAttributeScreeningEnabledSetting.settingValue === 'true' : undefined;
+}
+
+const selectBooleanSetting = (state: RootState, key: SettingKey) => {
+  const setting = state.settings.settings?.find((s) => s.settingKey === key);
+  return setting ? setting.settingValue === 'true' : undefined;
+}
+
+export const selectIsSensitiveScreeningEnabledForOrgLeader = (state: RootState) =>
+  selectBooleanSetting(state, SettingKey.IsSensitiveScreeningEnabledForOrgLeader);
+
+export const selectIsSensitiveScreeningEnabledForLeaderAssistant = (state: RootState) =>
+  selectBooleanSetting(state, SettingKey.IsSensitiveScreeningEnabledForLeaderAssistant);
+
+export const selectIsSensitiveScreeningEnabledForConfiguredAttribute = (state: RootState) =>
+  selectBooleanSetting(state, SettingKey.IsSensitiveScreeningEnabledForConfiguredAttribute);
 
 export const selectIsAITitleEnabled = (state: RootState) => {
   const settingsArray = state.settings.settings;

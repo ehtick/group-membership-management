@@ -27,12 +27,13 @@ using Microsoft.OpenApi.Models;
 using Repositories.BlobStorage;
 using Repositories.Contracts;
 using Repositories.Contracts.InjectConfig;
-using Repositories.DataFactory;
 using Repositories.EntityFramework;
+using Repositories.EntityFramework.AdfContexts;
 using Repositories.EntityFramework.Contexts;
 using Repositories.GraphGroups;
 using Repositories.Localization;
 using Repositories.NotificationsRepository;
+using Repositories.RetryPolicyProvider;
 using Repositories.ServiceBusQueue;
 using Repositories.ServiceStatus;
 using Repositories.SqlMembershipRepository;
@@ -78,13 +79,13 @@ namespace WebApi
             builder.Services.AddDbContext<GMMContext>(options =>
                 options.UseSqlServer(builder.Configuration.GetConnectionString("JobsContext"), sqlServerOptions =>
                 {
-                    sqlServerOptions.EnableRetryOnFailure();
+                    sqlServerOptions.EnableGmmRetryOnFailure();
                 }));
 
             builder.Services.AddDbContext<GMMReadContext>(options =>
                 options.UseSqlServer(builder.Configuration.GetConnectionString("JobsContextReadOnly"), sqlServerOptions =>
                 {
-                    sqlServerOptions.EnableRetryOnFailure();
+                    sqlServerOptions.EnableGmmRetryOnFailure();
                 }));
 
             builder.Services.Configure<WebAPISettings>(builder.Configuration.GetSection("WebAPI:Settings"));
@@ -102,8 +103,11 @@ namespace WebApi
                     .Select("Mail:*")
                     .Select("GraphAPI:*")
                     .Select("PendingConfiguration:*")
+                    .Select("AutoApprover:*")
                     .Select("TeamsChannel:*")
-                    .Select("AzureMaintenance:*");
+                    .Select("AzureMaintenance:*")
+                    .Select("MaxRetryAfterAttempts")
+                    .Select("MaxExceptionHandlingAttempts");
             });
 
             // Add services to the container.
@@ -302,39 +306,18 @@ namespace WebApi
             });
             builder.Services.AddSingleton<ILocalizationRepository, LocalizationRepository>();
 
-            builder.Services.AddOptions<DataFactorySecrets<IDataFactoryRepository>>().Configure<IConfiguration>((settings, configuration) =>
-            {
-                settings.Pipeline = configuration.GetValue<string>("ADF:Pipeline");
-                settings.DataFactoryName = configuration.GetValue<string>("ADF:DataFactoryName");
-                settings.SubscriptionId = configuration.GetValue<string>("ADF:SubscriptionId");
-                settings.ResourceGroup = configuration.GetValue<string>("ADF:ResourceGroup");
-            });
-
-            builder.Services.AddSingleton<IDataFactorySecret<IDataFactoryRepository>>(services =>
-            {
-                var settings = services.GetRequiredService<IOptions<DataFactorySecrets<IDataFactoryRepository>>>();
-                return new DataFactorySecrets<IDataFactoryRepository>(
-                    settings.Value.Pipeline,
-                    settings.Value.DataFactoryName,
-                    settings.Value.SubscriptionId,
-                    settings.Value.ResourceGroup
-                );
-            });
-
-            builder.Services.AddSingleton<IKeyVaultSecret<ISqlMembershipRepository>>(services => new KeyVaultSecret<ISqlMembershipRepository>(services.GetService<IConfiguration>().GetValue<string>("Settings:SqlServerConnectionString")));
+            builder.Services.AddSingleton<IKeyVaultSecret<ISqlMembershipRepository>>(_ => new KeyVaultSecret<ISqlMembershipRepository>(builder.Configuration.GetValue<string>("Settings:SqlServerConnectionString")));
             builder.Services.AddSingleton<ISqlMembershipRepository, SqlMembershipRepository>();
+            builder.Services.AddDbContext<AdfContext>(options =>
+                options.UseSqlServer(builder.Configuration.GetValue<string>("Settings:SqlServerConnectionString"), sqlServerOptions =>
+                {
+                    sqlServerOptions.EnableRetryOnFailure();
+                }));
+            builder.Services.AddScoped<IAdfRunHistoryRepository, AdfRunHistoryRepository>();
 
             builder.Services.AddScoped<INotificationRepository, NotificationRepository>();
 
-            builder.Services.Configure<GraphCredentials>(options =>
-            {
-                builder.Configuration.GetSection("Settings:GraphCredentials").Bind(options);
-                options.AppRegistrationName = builder.Configuration["GraphAPI:GraphAppName"];
-                options.UAMIName = builder.Configuration["GraphAPI:GraphUAMIName"];
-            });
-
-            builder.Services.AddGraphAPIClient()
-            .AddScoped<IGraphGroupRepository, GraphGroupRepository>();
+            ConfigureGraphRepository(builder.Services, builder.Configuration);
 
             builder.Services.AddSingleton<ITeamsChannelConfig>(services =>
             {
@@ -400,7 +383,6 @@ namespace WebApi
                 settings.KeyVaultName = configuration.GetValue<string>("Settings:GraphCredentials:KeyVaultName");
             });
 
-            builder.Services.AddScoped<IDataFactoryRepository, DataFactoryRepository>();
             builder.Services.AddScoped<IDatabaseSyncJobsRepository, DatabaseSyncJobsRepository>();
             builder.Services.AddSingleton<IBlobStorageRepository>(sp =>
             {
@@ -424,11 +406,12 @@ namespace WebApi
             builder.Services.AddScoped<IServiceStatusRepository, ServiceStatusRepository>();
 
             builder.Services.AddOptions<ResourceManagerServiceConfiguration>()
-                            .Configure<IConfiguration, IDataFactorySecret<IDataFactoryRepository>>((settings, configuration, dataFactorySecrets) =>
+                            .Configure<IConfiguration>((settings, configuration) =>
                             {
-                                var computeResourceGroup = dataFactorySecrets.ResourceGroup.Replace("data", "compute", StringComparison.InvariantCultureIgnoreCase);
-                                settings.SubscriptionId = dataFactorySecrets.SubscriptionId;
-                                settings.DataResourceGroup = dataFactorySecrets.ResourceGroup;
+                                var dataResourceGroup = configuration.GetValue<string>("ADF:ResourceGroup");
+                                var computeResourceGroup = dataResourceGroup.Replace("data", "compute", StringComparison.InvariantCultureIgnoreCase);
+                                settings.SubscriptionId = configuration.GetValue<string>("ADF:SubscriptionId");
+                                settings.DataResourceGroup = dataResourceGroup;
                                 settings.ComputeResourceGroup = computeResourceGroup;
                             });
 
@@ -437,6 +420,13 @@ namespace WebApi
                 var settings = services.GetRequiredService<IOptions<ResourceManagerServiceConfiguration>>();
                 var logger = services.GetRequiredService<ILogger<ResourceManagerService>>();
                 return new ResourceManagerService(settings.Value, logger);
+            });
+
+            builder.Services.AddSingleton<IAksWorkloadService, AksWorkloadService>(services =>
+            {
+                var settings = services.GetRequiredService<IOptions<ResourceManagerServiceConfiguration>>();
+                var logger = services.GetRequiredService<ILogger<AksWorkloadService>>();
+                return new AksWorkloadService(settings.Value, logger);
             });
 
             builder.Services.AddOptions<OperationsSettings>().Configure<IConfiguration, IServiceProvider>((settings, configuration, services) =>
@@ -452,6 +442,11 @@ namespace WebApi
                 settings.DataResourceGroupName = rmsc.Value.DataResourceGroup;
                 settings.ComputeResourceGroupName = rmsc.Value.ComputeResourceGroup;
                 settings.FunctionsStorageAccountName = configuration.GetValue<string>("Settings:FunctionsStorageAccountName");
+                settings.DeployAks = GetBoolSetting(configuration, "Settings:DeployAks", false);
+                settings.AksServices = configuration.GetValue<string>("Settings:AksServices")?
+                    .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray() ?? [];
             });
 
             builder.Services.AddOptions<PendingConfigurationConfig>().Configure<IConfiguration>((settings, configuration) =>
@@ -518,6 +513,13 @@ namespace WebApi
                 return new ServiceBusQueueRepository(sender);
             });
 
+            // Supplies attribute labels and coded-value meanings to AI title generation so titles
+            // do not misinterpret organization-specific HR codes. The cache is a singleton because
+            // title generation runs on a debounced editing path and the lookups behind it are
+            // tenant-level and expensive.
+            builder.Services.AddSingleton<Services.SqlFilterAttributeContextCache>();
+            builder.Services.AddScoped<ISqlFilterAttributeContextService, Services.SqlFilterAttributeContextService>();
+
             builder.Services.AddCopilotServices(builder.Configuration);
 
             builder.Services.AddSignalR().AddAzureSignalR(builder.Configuration["Settings:AzureSignalRConnectionString"]);
@@ -579,6 +581,13 @@ namespace WebApi
                 db.Database.Migrate();
             }
 
+            // AdfRunHistory lives in the ADF database, so it is migrated through its own context.
+            using (var scope = app.Services.CreateScope())
+            {
+                var adfContext = scope.ServiceProvider.GetRequiredService<AdfContext>();
+                adfContext.Database.Migrate();
+            }
+
             app.UseAzureAppConfiguration();
 
             app.UseHttpsRedirection();
@@ -617,6 +626,39 @@ namespace WebApi
                 .ExcludeFromDescription();
 
             app.Run();
+        }
+
+        internal static void ConfigureGraphRepository(
+            IServiceCollection services,
+            IConfiguration configuration)
+        {
+            services.AddOptions<GraphServiceAttemptsValue>().Configure<IConfiguration>((settings, currentConfiguration) =>
+            {
+                settings.MaxRetryAfterAttempts = GetIntSetting(
+                    currentConfiguration,
+                    "MaxRetryAfterAttempts",
+                    4);
+                settings.MaxExceptionHandlingAttempts = GetIntSetting(
+                    currentConfiguration,
+                    "MaxExceptionHandlingAttempts",
+                    2);
+            });
+            services.AddSingleton<IGraphServiceAttemptsValue>(serviceProvider =>
+            {
+                var options = serviceProvider.GetRequiredService<IOptions<GraphServiceAttemptsValue>>();
+                return new GraphServiceAttemptsValue(
+                    options.Value.MaxRetryAfterAttempts,
+                    options.Value.MaxExceptionHandlingAttempts);
+            });
+            services.AddScoped<IRetryPolicyProvider, RetryPolicyProvider>();
+            services.Configure<GraphCredentials>(options =>
+            {
+                configuration.GetSection("Settings:GraphCredentials").Bind(options);
+                options.AppRegistrationName = configuration["GraphAPI:GraphAppName"];
+                options.UAMIName = configuration["GraphAPI:GraphUAMIName"];
+            });
+            services.AddGraphAPIClient()
+                .AddScoped<IGraphGroupRepository, GraphGroupRepository>();
         }
 
         private static async Task<ICollection<SecurityKey>> GetSigningKeysFromUrlAsync(string url)

@@ -5,9 +5,12 @@ import {
     type AdminConfigStyleProps,
     type AdminConfigStyles,
 } from './AdminConfig.types';
+import { getAccessibleStatusColors, isDarkTheme } from '../../theme/accessibleColors';
 
 export const getStyles = (props: AdminConfigStyleProps): AdminConfigStyles => {
     const { className, theme } = props;
+    const isDarkMode = isDarkTheme(theme);
+    const statusColors = getAccessibleStatusColors(theme);
 
     return {
         root: [{
@@ -108,6 +111,30 @@ export const getStyles = (props: AdminConfigStyleProps): AdminConfigStyles => {
             border: '1px solid',
             borderColor: theme.palette.neutralQuaternary,
             background: theme.palette.white,
+        },
+        sensitiveHintIcon: {
+            fontSize: 14,
+            color: theme.palette.themePrimary,
+            verticalAlign: 'text-bottom',
+            marginRight: 6
+        },
+        sensitiveSummarySeparator: {
+            margin: '0 6px',
+            color: theme.palette.neutralTertiary
+        },
+        sensitiveSummary: {
+            fontSize: 12,
+            lineHeight: '18px',
+            marginBottom: 12
+        },
+        screeningRow: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            fontSize: 13,
+            paddingLeft: 16,
+            selectors: { '.ms-Icon': { marginLeft: 6 } }
         },
         aiSettingsLeaveEmptyNote: {
             display: 'flex',
@@ -286,10 +313,6 @@ export const getStyles = (props: AdminConfigStyleProps): AdminConfigStyles => {
             fontWeight: 600,
             fontSize: 16,
         },
-        serviceNotificationDescription: {
-            fontSize: 14,
-            fontWeight: 400,
-        },
         serviceNotificationToggle: {
             marginTop: 12,
             marginBottom: 0,
@@ -315,6 +338,171 @@ export const getStyles = (props: AdminConfigStyleProps): AdminConfigStyles => {
         serviceNotificationErrorMessage: {
             marginTop: 8,
         },
+        serviceNotificationInfoIcon: {
+            fontSize: 14,
+            color: theme.palette.themePrimary,
+        },
+        dashboardRoot: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+            minWidth: 0,
+            marginTop: 24,
+        },
+        dashboardHeader: {
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+        },
+        dashboardHeading: {
+            margin: 0,
+            fontSize: 14,
+            fontWeight: 600,
+            lineHeight: '20px',
+            textTransform: 'uppercase',
+            color: statusColors.accentText,
+        },
+        dashboardToolbar: {
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'flex-end',
+            gap: 8,
+            minWidth: 0,
+            maxWidth: '100%',
+        },
+        dashboardRefresh: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            minWidth: 0,
+            maxWidth: '100%',
+        },
+        dashboardSection: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+            minWidth: 0,
+            padding: 18,
+            borderRadius: 8,
+            border: `1px solid ${theme.palette.neutralQuaternary}`,
+            backgroundColor: theme.palette.white,
+            boxSizing: 'border-box',
+        },
+        dashboardSectionRow: {
+            display: 'grid',
+            gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+            gap: 12,
+            alignItems: 'stretch',
+            '@media (max-width: 1050px)': {
+                gridTemplateColumns: 'minmax(0, 1fr)',
+            },
+        },
+        dashboardCardHeader: {
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+        },
+        dashboardCardTitle: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+        },
+        dashboardInfoIcon: {
+            fontSize: 12,
+            color: theme.palette.neutralPrimary,
+            cursor: 'help',
+        },
+        dashboardSnapshot: {
+            fontSize: 12,
+            color: theme.palette.neutralSecondary,
+        },
+        dashboardTable: {
+            minWidth: 0,
+            maxWidth: '100%',
+            overflowX: 'auto',
+            selectors: {
+                '.ms-DetailsHeader': {
+                    paddingTop: 0,
+                    borderBottomColor: theme.palette.neutralTertiaryAlt,
+                },
+                '.ms-DetailsHeader-cellTitle': {
+                    fontWeight: 400,
+                },
+                '.ms-DetailsRow': {
+                    borderBottom: `1px solid ${theme.palette.neutralLight}`,
+                    color: theme.palette.neutralPrimary,
+                },
+            },
+        },
+        dashboardBreakdown: {
+            marginTop: 4,
+            paddingTop: 12,
+            borderTop: `1px solid ${theme.palette.neutralLight}`,
+            selectors: {
+                summary: {
+                    cursor: 'pointer',
+                    color: statusColors.accentText,
+                    fontSize: 12,
+                },
+            },
+        },
+        dashboardHint: {
+            display: 'block',
+            margin: 0,
+            fontSize: 12,
+            lineHeight: '20px',
+            color: theme.palette.neutralPrimary,
+        },
+        dashboardEmpty: {
+            display: 'block',
+            padding: '8px 0',
+            color: theme.palette.neutralSecondary,
+        },
+        dashboardCounts: {
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 8,
+        },
+        dashboardCount: {
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flex: '1 1 100px',
+            gap: 6,
+            minWidth: 0,
+            padding: '5px 8px',
+            borderRadius: 5,
+            borderLeftWidth: 4,
+            borderLeftStyle: 'solid',
+            backgroundColor: isDarkMode ? theme.palette.neutralLight : theme.palette.neutralLighter,
+            boxSizing: 'border-box',
+        },
+        dashboardHeadlineCount: {
+            flexDirection: 'column',
+            gap: 2,
+            padding: '8px 12px',
+        },
+        dashboardCountLabel: {
+            fontSize: 14,
+            lineHeight: '20px',
+            color: theme.palette.neutralPrimary,
+            minWidth: 0,
+            maxWidth: '100%',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+        },
+        dashboardCountValue: {
+            fontSize: 14,
+            fontWeight: 600,
+            lineHeight: '20px',
+            color: theme.palette.neutralPrimary,
+            flexShrink: 0,
+        },
     };
 };
-

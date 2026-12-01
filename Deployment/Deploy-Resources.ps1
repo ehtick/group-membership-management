@@ -51,6 +51,13 @@ $sharedScriptsDirectory = Join-Path $PSScriptRoot "../Scripts"
 . (Join-Path $sharedScriptsDirectory 'ReusableModules/DeploymentLogging.ps1')
 . (Join-Path $sharedScriptsDirectory 'FunctionAppCompat.ps1')
 . (Join-Path $sharedScriptsDirectory 'GMM-WebAPI-Operations.ps1')
+$aksScriptsDirectory = Join-Path $sharedScriptsDirectory 'AKS'
+. (Join-Path $aksScriptsDirectory 'Invoke-AzCli.ps1')
+. (Join-Path $aksScriptsDirectory 'Connect-AksCluster.ps1')
+. (Join-Path $aksScriptsDirectory 'Resolve-AksHostedServices.ps1')
+. (Join-Path $aksScriptsDirectory 'Set-AksResources.ps1')
+. (Join-Path $aksScriptsDirectory 'Test-AksWorkloadDependencies.ps1')
+. (Join-Path $aksScriptsDirectory 'Set-AksWorkload.ps1')
 
 function Set-PostDeploymentUpdates {
     [CmdletBinding()]
@@ -148,7 +155,17 @@ function Set-Subscription {
 }
 
 function Set-ResourceProviders {
-    foreach ($namespace in @("Microsoft.ServiceBus", "Microsoft.Insights", "Microsoft.OperationalInsights", "Microsoft.AlertsManagement", "Microsoft.Storage", "Microsoft.AppConfiguration", "Microsoft.Sql", "Microsoft.Web", "Microsoft.Cdn", "Microsoft.DataFactory", "Microsoft.SignalRService", "Microsoft.DevTestLab", "Microsoft.ContainerService")) {
+    param (
+        [Parameter(Mandatory = $false)]
+        [bool]$DeployAks = $false
+    )
+
+    $namespaces = @("Microsoft.ServiceBus", "Microsoft.Insights", "Microsoft.OperationalInsights", "Microsoft.AlertsManagement", "Microsoft.Storage", "Microsoft.AppConfiguration", "Microsoft.Sql", "Microsoft.Web", "Microsoft.Cdn", "Microsoft.DataFactory", "Microsoft.SignalRService", "Microsoft.DevTestLab", "Microsoft.ContainerService")
+    if ($DeployAks) {
+        $namespaces += @("Microsoft.ContainerRegistry", "Microsoft.Compute")
+    }
+
+    foreach ($namespace in $namespaces) {
         Write-DeployLog -Level Info -Message "Checking if the resource provider $namespace is registered..."
         $provider = Invoke-WithRetry `
             -Operation { Get-AzResourceProvider -ProviderNamespace $namespace } `
@@ -739,9 +756,8 @@ function Set-ComputeResources {
 
     Write-DeployPhase -Name 'Setting Key Vault Secrets' -Event Begin
     
-    $storageAccountSecretName  = Get-DefaultString -Value $ParameterHashtable.storageAccountSecretName.value -Default "adfStorageAccountName"
     $dataResourceGroup = "$SolutionAbbreviation-data-$EnvironmentAbbreviation"
-    $secrets = @("sqlServerMSIConnectionString", $storageAccountSecretName, "sqlServerBasicConnectionString")
+    $secrets = @("sqlServerMSIConnectionString", "adfStorageAccountName", "sqlServerBasicConnectionString")
     Set-DefaultSecretsIfMissing `
         -KeyVaultName $dataResourceGroup `
         -SecretNames $secrets
@@ -788,39 +804,6 @@ function Set-ComputeResources {
         -BaseDelaySeconds 2
 
     Write-DeployPhase -Name 'Creating Compute Resources' -Event End
-}
-
-function Set-AksResources {
-    param (
-        [Parameter(Mandatory = $true)]
-        [string]$SolutionAbbreviation,
-        [Parameter(Mandatory = $true)]
-        [string]$EnvironmentAbbreviation,
-        [Parameter(Mandatory = $true)]
-        [string]$SubscriptionId,
-        [Parameter(Mandatory = $true)]
-        [string]$AksTemplateDirectoryPath,
-        [Parameter(Mandatory = $true)]
-        [Hashtable]$ParameterHashtable,
-        [Parameter(Mandatory = $false)]
-        [Hashtable]$AdditionalParameters = @{ parameters = @{} }
-    )
-
-    Write-DeployLog -Level Info -Message "Creating AKS resources"
-    $computeResourceGroup = "$SolutionAbbreviation-compute-$EnvironmentAbbreviation"
-    $templateFilePath = "$AksTemplateDirectoryPath/aksResources.json"
-    Invoke-WithRetry `
-        -Operation {
-            Start-ResourceDeployment `
-                -ResourceGroupName $computeResourceGroup `
-                -SubscriptionId $SubscriptionId `
-                -TemplateFilePath $templateFilePath `
-                -ParameterHashtable $ParameterHashtable `
-                -AdditionalParameters $AdditionalParameters
-        } `
-        -OperationName "Create AKS resources" `
-        -MaxAttempts $maxRetriesForDeploymentOperations `
-        -BaseDelaySeconds 2
 }
 
 function Set-ADFResources {
@@ -966,9 +949,13 @@ function Set-FunctionAuthenticationAllowedIdentities {
         [Parameter(Mandatory = $false)]
         [bool]$SkipAzureDataFactoryDeployment = $false,
         [Parameter(Mandatory = $false)]
+        [bool]$EnableMultiRegion = $false,
+        [Parameter(Mandatory = $false)]
         [string[]]$AdditionalAdfFunctionAppNames = @(),
         [Parameter(Mandatory = $false)]
-        [string[]]$AdditionalWebApiFunctionAppNames = @()
+        [string[]]$AdditionalWebApiFunctionAppNames = @(),
+        [Parameter(Mandatory = $false)]
+        [string[]]$AdditionalAdfFactoryNames = @()
     )
 
     Write-DeployLog -Level Info -Message "Setting Allowed Identities for Function Authentication"
@@ -977,22 +964,38 @@ function Set-FunctionAuthenticationAllowedIdentities {
     $computeResourceGroup = "$SolutionAbbreviation-compute-$EnvironmentAbbreviation"
 
     # Get ADF Managed Identity Principal ID (if ADF is deployed)
-    $adfMSIPrincipalId = $null
+    $adfMSIPrincipalIds = @()
     if ($SkipAzureDataFactoryDeployment -eq $false) {
-        Write-DeployLog -Level Info -Message "Retrieving ADF Managed Identity..."
-        $adfResourceName = "$SolutionAbbreviation-data-$EnvironmentAbbreviation-adf"
-        $adfResource = Invoke-WithRetry `
-            -Operation { Get-AzResource -ResourceGroupName $dataResourceGroup -ResourceType "Microsoft.DataFactory/factories" -Name $adfResourceName -ErrorAction SilentlyContinue } `
-            -OperationName "Get ADF resource" `
-            -MaxAttempts 3 -BaseDelaySeconds 2
-        if ($null -ne $adfResource -and $null -ne $adfResource.Identity) {
-            $adfMSIPrincipalId = $adfResource.Identity.PrincipalId
-            if (-not [string]::IsNullOrWhiteSpace($adfMSIPrincipalId)) {
-                Write-DeployLog -Level Success -Message "ADF Managed Identity: $adfMSIPrincipalId"
+        $adfFactoryNames = @("$SolutionAbbreviation-data-$EnvironmentAbbreviation-adf") + $AdditionalAdfFactoryNames |
+            Select-Object -Unique
+        $adfResources = @(
+            foreach ($factoryName in $adfFactoryNames) {
+                @{
+                    Name = $factoryName
+                    ResourceGroup = $dataResourceGroup
+                }
+                if ($EnableMultiRegion) {
+                    @{
+                        Name = "$factoryName-sec"
+                        ResourceGroup = "$dataResourceGroup-sec"
+                    }
+                }
             }
-        }
-        else {
-            Write-DeployLog -Level Warn -Message "ADF resource not found or has no managed identity"
+        )
+
+        foreach ($adfResourceDescriptor in $adfResources) {
+            Write-DeployLog -Level Info -Message "Retrieving ADF Managed Identity for $($adfResourceDescriptor.Name)..."
+            $adfResource = Invoke-WithRetry `
+                -Operation { Get-AzResource -ResourceGroupName $adfResourceDescriptor.ResourceGroup -ResourceType "Microsoft.DataFactory/factories" -Name $adfResourceDescriptor.Name -ErrorAction SilentlyContinue } `
+                -OperationName "Get ADF resource $($adfResourceDescriptor.Name)" `
+                -MaxAttempts 3 -BaseDelaySeconds 2
+            if ($null -ne $adfResource -and $null -ne $adfResource.Identity) {
+                $principalId = $adfResource.Identity.PrincipalId
+                if (-not [string]::IsNullOrWhiteSpace($principalId)) {
+                    $adfMSIPrincipalIds += $principalId
+                    Write-DeployLog -Level Success -Message "ADF Managed Identity: $principalId"
+                }
+            }
         }
     }
     else {
@@ -1028,10 +1031,10 @@ function Set-FunctionAuthenticationAllowedIdentities {
     
 
     # Update function apps that need ADF access
-    if ([string]::IsNullOrWhiteSpace($adfMSIPrincipalId) -eq $false) {
+    if ($adfMSIPrincipalIds.Count -gt 0) {
         Write-DeployLog -Level Info -Message "Updating function apps for ADF access..."
         Update-FunctionAppAuthSettings -FunctionAppNames $adfFunctionAppNames `
-            -AllowedPrincipalIds @($adfMSIPrincipalId) `
+            -AllowedPrincipalIds $adfMSIPrincipalIds `
             -SolutionAbbreviation $SolutionAbbreviation `
             -EnvironmentAbbreviation $EnvironmentAbbreviation `
             -SubscriptionId $SubscriptionId
@@ -1412,7 +1415,9 @@ function Set-GMMResources {
         [Parameter(Mandatory = $true)]
         [string]$ScriptsDirectory,
         [Parameter(Mandatory = $true)]
-        [hashtable]$ParameterHashtable
+        [hashtable]$ParameterHashtable,
+        [Parameter(Mandatory = $true)]
+        [object[]]$ResolvedAksServices
     )
 
     # deploy resources
@@ -1568,6 +1573,7 @@ function Set-GMMResources {
             -SubscriptionId                 $SubscriptionId `
             -AksTemplateDirectoryPath       $TemplateFilesDirectory `
             -ParameterHashtable             $ParameterHashtable `
+            -Services                       $ResolvedAksServices `
             -AdditionalParameters           $commonParametersObject
 
         Start-Sleep -Seconds 10
@@ -1595,11 +1601,13 @@ function Set-GMMResources {
     $enableFunctionAuthentication = Get-Default -Value $ParameterHashtable['enableFunctionAuthentication'].value -Default $false
 
     if ($enableFunctionAuthentication -eq $true) {
+        $enableMultiRegion = Get-Default -Value $ParameterHashtable['enableMultiRegion'].value -Default $false
         Set-FunctionAuthenticationAllowedIdentities `
             -SolutionAbbreviation $SolutionAbbreviation `
             -EnvironmentAbbreviation $EnvironmentAbbreviation `
             -SubscriptionId $SubscriptionId `
-            -SkipAzureDataFactoryDeployment $skipAzureDataFactoryDeployment
+            -SkipAzureDataFactoryDeployment $skipAzureDataFactoryDeployment `
+            -EnableMultiRegion $enableMultiRegion
     }
     else {
         Write-DeployLog -Level Warn -Message "Skipping function authentication allowed identities (enableFunctionAuthentication = false)"
@@ -1668,11 +1676,13 @@ function Set-SqlContainedUser {
     $roleClauses = ($Roles | ForEach-Object { "ALTER ROLE $_ ADD MEMBER [$PrincipalName]" }) -join "
             "
 
+    # Role membership is reconciled on every run so existing principals pick up added roles;
+    # ADD MEMBER is a no-op when the principal is already a member.
     $sqlScript = "IF NOT EXISTS (SELECT * FROM sys.database_principals WHERE name = N'$PrincipalName')
         BEGIN
             CREATE USER [$PrincipalName] FROM EXTERNAL PROVIDER
-            $roleClauses
-        END"
+        END
+        $roleClauses"
 
     $roleCommand = $connection.CreateCommand()
     $roleCommand.CommandText = $sqlScript
@@ -1780,8 +1790,12 @@ function Set-SQLServerPermissions {
         [Parameter(Mandatory = $true)]
         [string]$ConnectionStringADF,
         [Parameter(Mandatory = $false)]
-        [bool]$DeployAks = $false
+        [bool]$DeployAks = $false,
+        [Parameter(Mandatory = $false)]
+        [string[]]$AksServices = @()
     )
+
+    if ($DeployAks -and $AksServices.Count -eq 0) { throw 'AksServices is required when DeployAks is true; pass the aksServices deployment parameter.' }
 
     # SQL Permissions
     Write-DeployPhase -Name 'Granting SQL Database Permissions' -Event Begin
@@ -1823,9 +1837,7 @@ function Set-SQLServerPermissions {
     }
 
     if ($DeployAks -eq $true) {
-        $aksServices = @('JobTrigger')
-
-        foreach ($aksService in $aksServices) {
+        foreach ($aksService in $AksServices) {
             $aksIdentityName = "$SolutionAbbreviation-identity-$EnvironmentAbbreviation-aks-$aksService"
 
             $aksIdentity = Invoke-WithRetry `
@@ -1867,12 +1879,19 @@ function Set-SQLServerPermissions {
 
         foreach ($functionApp in $functionAppsADF) {
 
+            # WebApi applies the AdfContext migration (dbo.AdfRunHistory) at startup, which needs DDL rights.
+            # AgentReader inserts into the agents table. The remaining apps only read the ADF database.
+            $adfRoles = if ($functionApp.Name -match "-webapi") { @('db_datareader', 'db_datawriter', 'db_ddladmin') }
+                        elseif ($functionApp.Name -match "-AgentReader") { @('db_datareader', 'db_datawriter') }
+                        else { @('db_datareader') }
+
             Set-SqlContainedUser `
                 -PrincipalName           $functionApp.Name `
                 -ConnectionString        $ConnectionStringADF `
                 -DatabaseName            $databaseNameADF `
                 -SolutionAbbreviation    $SolutionAbbreviation `
-                -EnvironmentAbbreviation $EnvironmentAbbreviation
+                -EnvironmentAbbreviation $EnvironmentAbbreviation `
+                -Roles                   $adfRoles
         }
     }
     Write-DeployPhase -Name 'Granting SQL Database Permissions' -Event End
@@ -1895,7 +1914,11 @@ function Set-RBACPermissions {
         [Parameter(Mandatory = $false)]
         [bool] $SkipNetworkingDeployment = $false,
         [Parameter(Mandatory = $false)]
-        [string] $BastionVnetAddressPrefix = '10.0.0.0/24'
+        [string] $BastionVnetAddressPrefix = '10.0.0.0/24',
+        [Parameter(Mandatory = $false)]
+        [bool] $DeployAks = $false,
+        [Parameter(Mandatory = $false)]
+        [bool] $EnableMultiRegion = $false
     )
 
     # grant permissions to resources
@@ -1910,7 +1933,9 @@ function Set-RBACPermissions {
         -SetUserAssignedManagedIdentityPermissions $SetUserAssignedManagedIdentityPermissions `
         -SkipPrivilegedDirectoryActions $SkipPrivilegedDirectoryActions `
         -SkipNetworkingDeployment $SkipNetworkingDeployment `
-        -BastionVnetAddressPrefix $BastionVnetAddressPrefix
+        -BastionVnetAddressPrefix $BastionVnetAddressPrefix `
+        -DeployAks $DeployAks `
+        -EnableMultiRegion $EnableMultiRegion
     Write-DeployPhase -Name 'Granting Resource Permissions' -Event End
 
 }
@@ -2131,6 +2156,7 @@ function Set-KeyVaultFirewallRules {
     Write-DeployPhase -Name 'Configuring Firewall Rules' -Event End
 }
 
+# Unused: the WebApi Stop operation is used instead. Remove after the full transition to Kubernetes.
 function Stop-FunctionApps {
     param (
         [Parameter(Mandatory = $true)]
@@ -2156,6 +2182,7 @@ function Stop-FunctionApps {
     }
 }
 
+# Unused: the WebApi Reschedule and Start operations are used instead. Remove after the full transition to Kubernetes.
 function Start-FunctionApps {
     param (
         [Parameter(Mandatory = $true)]
@@ -2183,7 +2210,8 @@ function Start-FunctionApps {
     foreach ($functionApp in $functionApps) {
         if ($functionApp.Name -match "JobTrigger") {
             $jobTriggerApp = $functionApp
-            Write-DeployLog -Level Info -Message "Skipping $($functionApp.Name) (will start last)"
+            $jobTriggerDisposition = if ($SkipJobTrigger) { 'will be stopped - it runs on the cluster here' } else { 'will start last' }
+            Write-DeployLog -Level Info -Message "Skipping $($functionApp.Name) ($jobTriggerDisposition)"
             continue
         }
         Write-DeployLog -Level Info -Message "Starting function app $($functionApp.Name)"
@@ -2193,7 +2221,15 @@ function Start-FunctionApps {
             -MaxAttempts 3 -BaseDelaySeconds 2
     }
 
-    if ($null -ne $jobTriggerApp -and -not $SkipJobTrigger) {
+    if ($null -ne $jobTriggerApp -and $SkipJobTrigger) {
+        Write-DeployLog -Level Info -Message "Stopping $($jobTriggerApp.Name) - it runs on the cluster in this environment and must not dispatch from the function app as well."
+        $jobTriggerAppName = $jobTriggerApp.Name
+        Invoke-WithRetry `
+            -Operation { Stop-FunctionAppCompat -ResourceGroupName $ResourceGroupName -Name $jobTriggerAppName } `
+            -OperationName "Stop $jobTriggerAppName" `
+            -MaxAttempts 3 -BaseDelaySeconds 2
+    }
+    elseif ($null -ne $jobTriggerApp) {
         Write-DeployLog -Level Info -Message "Waiting $JobTriggerDelaySeconds seconds before starting JobTrigger..."
         Start-Sleep -Seconds $JobTriggerDelaySeconds
         Write-DeployLog -Level Info -Message "Starting $($jobTriggerApp.Name)"
@@ -2338,7 +2374,8 @@ function Set-GMMAppRegistrationsProgrammatically {
         [Parameter(Mandatory = $false)]
         [boolean]$SaveToKeyVault = $false,
         [Parameter(Mandatory = $false)]
-        [switch]$SkipFunctionAuthApp
+        [switch]$SkipFunctionAuthApp,
+        [boolean]$EnableDemoAgentPermissions = $false
     )
 
     Write-DeployLog -Level Info -Message "Creating app registrations programmatically...`n"
@@ -2367,6 +2404,7 @@ function Set-GMMAppRegistrationsProgrammatically {
 
     . ($ScriptsDirectory + '/ApplicationSetupScripts/Set-GraphCredentialsAzureADApplication.ps1')
     $graphInformation = Set-GraphCredentialsAzureADApplication `
+        -EnableDemoAgentPermissions:$EnableDemoAgentPermissions `
         -SolutionAbbreviation $SolutionAbbreviation `
         -EnvironmentAbbreviation $EnvironmentAbbreviation `
         -AppTenantId $DirectoryTenantId `
@@ -2710,7 +2748,8 @@ function Set-GMMAppRegistrationsManually {
         [Parameter(Mandatory = $false)]
         [string]$DirectoryTenantId,
         [Parameter(Mandatory = $false)]
-        [boolean]$EnableFunctionAuthentication = $false
+        [boolean]$EnableFunctionAuthentication = $false,
+        [boolean]$EnableDemoAgentPermissions = $false
     )
 
     Write-DeployLog -Level Warn -Message "MANUAL APP REGISTRATION SETUP REQUIRED"
@@ -2780,6 +2819,7 @@ function Set-GMMAppRegistrationsManually {
     Write-DeployLog -Level Success -Message "# 3. Graph Application"
     Write-DeployLog -Level Info -Message ". `"$ScriptsDirectory/ApplicationSetupScripts/Set-GraphCredentialsAzureADApplication.ps1`""
     Write-DeployLog -Level Info -Message "Set-GraphCredentialsAzureADApplication ``"
+    Write-DeployLog -Level Info -Message "-EnableDemoAgentPermissions:`$$EnableDemoAgentPermissions ``"
     Write-DeployLog -Level Info -Message "-SolutionAbbreviation `"$SolutionAbbreviation`" ``"
     Write-DeployLog -Level Info -Message "-EnvironmentAbbreviation `"$EnvironmentAbbreviation`" ``"
     Write-DeployLog -Level Info -Message "-AppTenantId `"$DirectoryTenantId`" ``"
@@ -2839,7 +2879,7 @@ function Set-GMMAppRegistrationsManually {
     # Validate each application
     $uiValid = Test-UIApplication -SolutionAbbreviation $SolutionAbbreviation -EnvironmentAbbreviation $EnvironmentAbbreviation
     $webApiValid = Test-WebApiApplication -SolutionAbbreviation $SolutionAbbreviation -EnvironmentAbbreviation $EnvironmentAbbreviation
-    $graphValid = Test-GraphCredentialsApplication -SolutionAbbreviation $SolutionAbbreviation -EnvironmentAbbreviation $EnvironmentAbbreviation
+    $graphValid = Test-GraphCredentialsApplication -SolutionAbbreviation $SolutionAbbreviation -EnvironmentAbbreviation $EnvironmentAbbreviation -EnableDemoAgentPermissions:$EnableDemoAgentPermissions
     $teamsChannelValid = Test-TeamsChannelApplication -SolutionAbbreviation $SolutionAbbreviation -EnvironmentAbbreviation $EnvironmentAbbreviation
     $functionAuthValid = if ($EnableFunctionAuthentication) {
         Test-FunctionAuthApplication -SolutionAbbreviation $SolutionAbbreviation -EnvironmentAbbreviation $EnvironmentAbbreviation
@@ -2933,7 +2973,8 @@ function Set-GMMAppRegistrations {
         [Parameter(Mandatory = $true)]
         [boolean] $SkipPrivilegedDirectoryActions,
         [Parameter(Mandatory = $false)]
-        [boolean] $EnableFunctionAuthentication = $false
+        [boolean] $EnableFunctionAuthentication = $false,
+        [boolean] $EnableDemoAgentPermissions = $false
     )
 
     Write-DeployPhase -Name 'Creating/Updating App Registrations' -Event Begin
@@ -2941,6 +2982,7 @@ function Set-GMMAppRegistrations {
     if ($SkipPrivilegedDirectoryActions -eq $true) {
         # Manual flow - prompt user to create app registrations
         $appCreationResult = Set-GMMAppRegistrationsManually `
+            -EnableDemoAgentPermissions $EnableDemoAgentPermissions `
             -SolutionAbbreviation $SolutionAbbreviation `
             -EnvironmentAbbreviation $EnvironmentAbbreviation `
             -ScriptsDirectory $ScriptsDirectory `
@@ -2955,6 +2997,7 @@ function Set-GMMAppRegistrations {
             $skipFunctionAuthAppParam = @{ SkipFunctionAuthApp = $true }
         }
         $appCreationResult = Set-GMMAppRegistrationsProgrammatically `
+            -EnableDemoAgentPermissions $EnableDemoAgentPermissions `
             -SolutionAbbreviation $SolutionAbbreviation `
             -EnvironmentAbbreviation $EnvironmentAbbreviation `
             -ScriptsDirectory $ScriptsDirectory `
@@ -3445,6 +3488,11 @@ function Set-PublishUICode {
 }
 
 function Test-ScriptDependencies {
+    param (
+        [Parameter(Mandatory = $false)]
+        [bool]$DeployAks = $false
+    )
+
     Write-DeployPhase -Name 'Verifying Dependencies' -Event Begin
     $dependenciesPresent = $true
     $scriptsDirectory = Split-Path $PSScriptRoot -Parent
@@ -3524,6 +3572,10 @@ function Test-ScriptDependencies {
         Write-DeployLog -Level Success -Message "swa version $desiredVersion installed successfully."
     } else {
         throw "Failed to install swa version $desiredVersion."
+    }
+
+    if ($DeployAks -eq $true) {
+        Test-AksWorkloadDependencies
     }
 
     # Required paths and files
@@ -3631,10 +3683,12 @@ function Initialize-ScriptDependencies {
         [Parameter(Mandatory = $false)]
         [bool]$AssertUserPermissions = $true,
         [Parameter(Mandatory = $false)]
-        [bool]$SkipAuthentication = $false
+        [bool]$SkipAuthentication = $false,
+        [Parameter(Mandatory = $false)]
+        [bool]$DeployAks = $false
     )
 
-    Test-ScriptDependencies
+    Test-ScriptDependencies -DeployAks $DeployAks
 
     if ($SkipModuleInstallation -eq $true) {
         Write-DeployLog -Level Warn -Message "Skipping module installation as per configuration [SkipModuleInstallation = $($SkipModuleInstallation)]."
@@ -3684,6 +3738,22 @@ function Initialize-ScriptDependencies {
         Set-Subscription `
                 -ScriptsDirectory $ScriptsDirectory `
                 -SubscriptionId $SubscriptionId
+
+        if ($DeployAks -eq $true) {
+            $cliAccount = Invoke-AzCli -AllowFailure `
+                -OperationName 'Check the Azure CLI sign-in' `
+                -Arguments @('account', 'show', '--only-show-errors')
+
+            if ($cliAccount.ExitCode -ne 0) {
+                Write-DeployLog -Level Info -Message "Connecting to the Azure CLI for the AKS workload deployment..."
+                $loginArguments = @('login', '--only-show-errors')
+                if ($UseDeviceAuthentication -eq $true) { $loginArguments += '--use-device-code' }
+                Invoke-AzCli -OperationName 'Azure CLI sign-in' -Arguments $loginArguments | Out-Null
+            }
+
+            Invoke-AzCli -OperationName 'Select the Azure CLI subscription' `
+                -Arguments @('account', 'set', '--subscription', $SubscriptionId, '--only-show-errors') | Out-Null
+        }
 
         Write-DeployPhase -Name 'Authenticating' -Event End
 
@@ -3736,6 +3806,15 @@ function Assert-RequiredParameters {
 
     if ($ParameterHashtable["appConfigurationDataOwners"].value[0] -eq "<guid>") {
         throw "Required parameter appConfigurationDataOwners is missing or empty. Please replace `<guid>` with a valid GUID."
+    }
+
+    $deployAks = Get-Default -Value $ParameterHashtable['deployAks'].value -Default $false
+    if ($deployAks -eq $true -and $ParameterHashtable.ContainsKey('aksPodCidr')) {
+        $podCidr = $ParameterHashtable['aksPodCidr'].value
+        if ($podCidr -isnot [string] -or
+            ($podCidr -cne '' -and $podCidr -cnotmatch '^\S+/19\z')) {
+            throw 'aksPodCidr must be an empty string or a whitespace-free string ending in /19.'
+        }
     }
 
     Write-DeployLog -Level Success -Message "All required parameters are provided."
@@ -3917,14 +3996,20 @@ function Deploy-Resources {
     $location                                       = $parameterHashtable.location.value
     $subscriptionId                                 = $parameterHashtable.subscriptionId.value
     $skipResourceProvidersCheck                     = $parameterHashtable.skipResourceProvidersCheck.value
-    $startFunctions                                 = $parameterHashtable.startFunctions.value
     $assertUserPermissions                          = $parameterHashtable.assertUserPermissions.value
     $isInitialDeployment                            = $parameterHashtable.isInitialDeployment.value
-    $resetGMMType                                   = $parameterHashtable.resetGMMType.value
+    $webApiOperationsAuthMethod                     = Get-DefaultString -Value $parameterHashtable.webApiOperationsAuthMethod.value -Default 'ServicePrincipal'
     $useDeviceAuthentication                        = $parameterHashtable.useDeviceAuthentication.value
     $skipModuleInstallation                         = $parameterHashtable.skipModuleInstallation.value
     $skipNetworkingDeployment                       = Get-Default -Value $ParameterHashtable['skipNetworkingDeployment'].value -Default $true
     $skipAuthentication                             = Get-Default -Value $ParameterHashtable['skipAuthentication'].value -Default $false
+    $deployAks                                      = Get-Default -Value $ParameterHashtable['deployAks'].value -Default $false
+    $resolvedAksServices                            = @(if ($deployAks -eq $true) {
+        Resolve-AksHostedServices `
+            -Names @($ParameterHashtable['aksServices'].value) `
+            -DeploymentPackagePath $templateFilesDirectory
+    })
+    $aksServiceNames                                = @($resolvedAksServices.Name)
     $enableFunctionAuthentication                   = Get-Default -Value $ParameterHashtable['enableFunctionAuthentication'].value -Default $false
 
     $setRBACPermissions             = Get-Default -Value $ParameterHashtable['setRBACPermissions'].value      -Default $false
@@ -3953,17 +4038,19 @@ function Deploy-Resources {
         -SkipModuleInstallation $skipModuleInstallation `
         -SkipPrivilegedDirectoryActions $skipPrivilegedDirectoryActions `
         -AssertUserPermissions $assertUserPermissions `
-        -SkipAuthentication $skipAuthentication
+        -SkipAuthentication $skipAuthentication `
+        -DeployAks $deployAks
 
     if (!$skipResourceProvidersCheck) {
         Write-DeployPhase -Name 'Registering Resource Providers' -Event Begin
-        Set-ResourceProviders
+        Set-ResourceProviders -DeployAks $deployAks
         Write-DeployPhase -Name 'Registering Resource Providers' -Event End
     }
 
     if ($parameterHashtable.skipAppRegistrationSetup.value -ne $true) {
         $isClientSecretAuth = if ($ParameterHashtable.authenticationType.value -eq "ClientSecret") { $true } else { $false }
         $appRegistrationSetupResult = Set-GMMAppRegistrations `
+                                        -EnableDemoAgentPermissions (Get-Default -Value $parameterHashtable['enableDemoAgentPermissions'].value -Default $false) `
                                         -SolutionAbbreviation $solutionAbbreviation `
                                         -EnvironmentAbbreviation $environmentAbbreviation `
                                         -ScriptsDirectory $scriptsDirectory `
@@ -3979,14 +4066,11 @@ function Deploy-Resources {
     if(!$isInitialDeployment) {
 
         . "$scriptsDirectory/GMM-WebAPI-Operations.ps1"
-        if($resetGMMType -eq "Credentials" -or $resetGMMType -eq "ServicePrincipal") {
-            Write-DeployLog -Level Info -Message "Stopping GMM via WebApi Stop endpoint before deployment..."
-            Invoke-GMMOperation -OperationName "Stop" -AuthMethod $resetGMMType `
-                -SolutionAbbreviation $solutionAbbreviation `
-                -EnvironmentAbbreviation $environmentAbbreviation
-        } else {
-            Write-DeployLog -Level Warn -Message "Skipping pre-deployment stop - resetGMMType is '$resetGMMType'."
-        }
+
+        Write-DeployLog -Level Info -Message "Stopping GMM via WebApi Stop endpoint before deployment..."
+        Invoke-GMMOperation -OperationName "Stop" -AuthMethod $webApiOperationsAuthMethod `
+            -SolutionAbbreviation $solutionAbbreviation `
+            -EnvironmentAbbreviation $environmentAbbreviation
 
         $connectionString = Get-KeyVaultSecretWithFirewallRetry `
             -VaultName "$SolutionAbbreviation-data-$environmentAbbreviation" `
@@ -4020,7 +4104,8 @@ function Deploy-Resources {
         -Location $location `
         -TemplateFilesDirectory $TemplateFilesDirectory `
         -ScriptsDirectory $ScriptsDirectory `
-        -ParameterHashtable $parameterHashtable
+        -ParameterHashtable $parameterHashtable `
+        -ResolvedAksServices $resolvedAksServices
 
     Start-Sleep -Seconds 30
 
@@ -4055,12 +4140,15 @@ function Deploy-Resources {
             -SolutionAbbreviation $solutionAbbreviation `
             -EnvironmentAbbreviation $environmentAbbreviation `
             -ConnectionString $connectionString `
-            -ConnectionStringADF $connectionStringADF
+            -ConnectionStringADF $connectionStringADF `
+            -DeployAks $deployAks `
+            -AksServices $aksServiceNames
     }
 
     if (($true -eq $setRBACPermissions) -and ($false -eq $skipRBACPermissions)) {
         $isUserAssignedManagedIdentityAuth = if ($parameterHashtable.authenticationType.value -eq "UserAssignedManagedIdentity") { $true } else { $false }
         $bastionVnetAddressPrefix = Get-Default -Value $parameterHashtable['bastionVnetAddressPrefix'].value -Default '10.0.0.0/24'
+        $enableMultiRegion = Get-Default -Value $parameterHashtable['enableMultiRegion'].value -Default $false
         Set-RBACPermissions `
         -SolutionAbbreviation $solutionAbbreviation `
         -EnvironmentAbbreviation $environmentAbbreviation `
@@ -4069,7 +4157,9 @@ function Deploy-Resources {
         -SetUserAssignedManagedIdentityPermissions $isUserAssignedManagedIdentityAuth `
         -SkipPrivilegedDirectoryActions $skipPrivilegedDirectoryActions `
         -SkipNetworkingDeployment $skipNetworkingDeployment `
-        -BastionVnetAddressPrefix $bastionVnetAddressPrefix
+        -BastionVnetAddressPrefix $bastionVnetAddressPrefix `
+        -DeployAks $deployAks `
+        -EnableMultiRegion $enableMultiRegion
     }
     elseif ($true -eq $skipRBACPermissions) {
         Write-DeployLog -Level Warn -Message "Skipping RBAC permissions as per configuration [skipRBACPermissions = $skipRBACPermissions]."
@@ -4083,6 +4173,17 @@ function Deploy-Resources {
     }
     else {
         Write-DeployLog -Level Warn -Message "Skipping function app code deployment as per configuration [skipFunctionAppCodeDeployment = $skipFunctionAppCodeDeployment]."
+    }
+
+    if ($deployAks -eq $true) {
+        Set-AksWorkload `
+            -SolutionAbbreviation    $solutionAbbreviation `
+            -EnvironmentAbbreviation $environmentAbbreviation `
+            -DeploymentPackagePath   $templateFilesDirectory `
+            -Services                $resolvedAksServices
+    }
+    else {
+        Write-DeployLog -Level Info -Message "Skipping the AKS workload deployment as per configuration [deployAks = $deployAks]."
     }
 
     # Configure web apps
@@ -4142,17 +4243,14 @@ function Deploy-Resources {
         Write-DeployLog -Level Warn -Message "Skipping post-deployment updates as per configuration [skipPostDeploymentUpdates = $skipPostDeploymentUpdates]."
     }
 
-    if (!$isInitialDeployment -and $resetGMMType -ne "Skip") {
-        Write-DeployLog -Level Info -Message "Calling Reschedule endpoint via WebApi..."
-        if ($resetGMMType -eq "Credentials" -or $resetGMMType -eq "ServicePrincipal") {
-            Invoke-GMMOperation -OperationName "Reschedule" -AuthMethod $resetGMMType `
-                -SolutionAbbreviation $solutionAbbreviation `
-                -EnvironmentAbbreviation $environmentAbbreviation
-        }
-        Write-DeployLog -Level Info -Message "Starting all remaining function apps..."
-        Start-FunctionApps -ResourceGroupName $computeResourceGroup
-    } elseif ($startFunctions) {
-        Start-FunctionApps -ResourceGroupName $computeResourceGroup
+    # The WebApi Start is the only thing that activates an AKS workload, so with deployAks it also runs on an initial deployment.
+    $startThroughWebApi = !$isInitialDeployment -or $deployAks -eq $true
+
+    if ($startThroughWebApi) {
+        Write-DeployLog -Level Info -Message "Calling Reschedule and Start endpoints via WebApi..."
+        Invoke-GMMRescheduleAndStart -AuthMethod $webApiOperationsAuthMethod `
+            -SolutionAbbreviation $solutionAbbreviation `
+            -EnvironmentAbbreviation $environmentAbbreviation
     }
 
     Write-DeployPhase -Name 'Deployment Complete' -Event Begin

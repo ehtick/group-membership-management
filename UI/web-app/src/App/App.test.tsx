@@ -3,7 +3,7 @@
 
 import React from 'react';
 import { screen, waitFor } from '@testing-library/react';
-import { initializeIcons } from '@fluentui/react';
+import { createTheme, initializeIcons } from '@fluentui/react';
 import { MemoryRouter } from 'react-router-dom';
 
 import { App } from './App';
@@ -17,9 +17,30 @@ import type { IGMMApi } from '../apis/IGMMApi';
 import { SqlMembershipSource } from '../models/SqlMembershipSource';
 import { SqlMembershipAttribute } from '../models/SqlMembershipAttribute';
 import { SettingKey } from '../models/SettingKey';
+import { getStyles } from './App.styles';
 
 beforeAll(() => {
   initializeIcons(undefined, { disableWarnings: true });
+});
+
+test('shows a pointer cursor only for interactive table headers and their content', () => {
+  const styles = getStyles({ theme: createTheme() });
+
+  expect(styles.root).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      selectors: {
+        '[role="columnheader"].is-actionable, [role="columnheader"].is-actionable *': {
+          cursor: 'pointer',
+        },
+        '[role="columnheader"].ms-DetailsHeader-cellIsCheck, [role="columnheader"].ms-DetailsHeader-cellIsCheck *': {
+          cursor: 'pointer',
+        },
+        'th a, th a *, th button, th button *, th [role="button"], th [role="button"] *': {
+          cursor: 'pointer',
+        },
+      },
+    }),
+  ]));
 });
 
 test('renders header after login', async () => {
@@ -45,6 +66,7 @@ test('renders header after login', async () => {
     isAutoApproverReader: false,
     isAISettingsReader: false,
     isCustomMembershipProviderReader: false,
+    isDashboardReader: false,
     isFetchingRoles: false,
   };
 
@@ -160,6 +182,7 @@ const buildNoAccessRoles = (): RolesResponse => ({
   isAutoApproverReader: false,
   isAISettingsReader: false,
   isCustomMembershipProviderReader: false,
+  isDashboardReader: false,
   isFetchingRoles: false,
 });
 
@@ -244,7 +267,9 @@ const buildGmmApiMock = (
   },
 });
 
-test('renders existing permissionDenied message when user has no access and dashboardUrl is unset', async () => {
+const guidancePrefix = (template: string) => template.split('{0}')[0].trim();
+
+test('renders the no GMM access reason without guidance when user holds no role and dashboardUrl is unset', async () => {
   const authenticationService = new OfflineAuthenticationService();
   const rolesResponse = buildNoAccessRoles();
   const preloadedState = buildPreloadedState(authenticationService, rolesResponse);
@@ -259,13 +284,14 @@ test('renders existing permissionDenied message when user has no access and dash
     { store }
   );
 
-  expect(await screen.findByText(defaultStrings.permissionDenied)).toBeInTheDocument();
+  expect(await screen.findByText(defaultStrings.noGmmAccessReason)).toBeInTheDocument();
+  expect(container.textContent).not.toContain(guidancePrefix(defaultStrings.accessGuidance));
   expect(
     container.querySelector('a[href="https://example.com/gmm-info"]')
   ).toBeNull();
 });
 
-test('renders access guidance with dashboard link when user has no access and dashboardUrl is set', async () => {
+test('renders the no GMM access reason with shared guidance link when dashboardUrl is set', async () => {
   const authenticationService = new OfflineAuthenticationService();
   const rolesResponse = buildNoAccessRoles();
   const dashboardSettings = [
@@ -284,8 +310,11 @@ test('renders access guidance with dashboard link when user has no access and da
   );
 
   expect(
-    await screen.findByText(defaultStrings.noOwnedGroupsAccessGuidanceLinkLabel)
+    await screen.findByText(defaultStrings.accessGuidanceLinkLabel)
   ).toBeInTheDocument();
+  expect(container.textContent).toContain(defaultStrings.noGmmAccessReason);
+  expect(container.textContent).not.toContain(defaultStrings.noOwnedGroupsReason);
+  expect(container.textContent).toContain(guidancePrefix(defaultStrings.accessGuidance));
 
   const link = container.querySelector('a[href="https://example.com/gmm-info"]') as HTMLAnchorElement | null;
   expect(link).not.toBeNull();
@@ -293,7 +322,34 @@ test('renders access guidance with dashboard link when user has no access and da
   expect(link?.getAttribute('rel')).toBe('noopener noreferrer');
 });
 
-test('renders existing permissionDenied message when dashboardUrl uses an unsafe scheme', async () => {
+test('renders the no owned groups reason with the same guidance link when the user holds a GMM role', async () => {
+  const authenticationService = new OfflineAuthenticationService();
+  const rolesResponse = { ...buildNoAccessRoles(), isJobOwnerEnabler: true };
+  const dashboardSettings = [
+    { settingKey: SettingKey.DashboardUrl, settingValue: 'https://example.com/gmm-info' },
+  ];
+  const preloadedState = buildPreloadedState(authenticationService, rolesResponse);
+  const gmmApiMock = buildGmmApiMock(rolesResponse, dashboardSettings);
+
+  const store = setupStore(preloadedState, { authenticationService }, { gmmApi: gmmApiMock });
+
+  const { container } = renderWithProviders(
+    <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <App />
+    </MemoryRouter>,
+    { store }
+  );
+
+  expect(
+    await screen.findByText(defaultStrings.accessGuidanceLinkLabel)
+  ).toBeInTheDocument();
+  expect(container.textContent).toContain(defaultStrings.noOwnedGroupsReason);
+  expect(container.textContent).not.toContain(defaultStrings.noGmmAccessReason);
+  expect(container.textContent).toContain(guidancePrefix(defaultStrings.accessGuidance));
+  expect(container.querySelector('a[href="https://example.com/gmm-info"]')).not.toBeNull();
+});
+
+test('renders the reason without guidance when dashboardUrl uses an unsafe scheme', async () => {
   const authenticationService = new OfflineAuthenticationService();
   const rolesResponse = buildNoAccessRoles();
   const dashboardSettings = [
@@ -311,7 +367,8 @@ test('renders existing permissionDenied message when dashboardUrl uses an unsafe
     { store }
   );
 
-  expect(await screen.findByText(defaultStrings.permissionDenied)).toBeInTheDocument();
+  expect(await screen.findByText(defaultStrings.noGmmAccessReason)).toBeInTheDocument();
+  expect(container.textContent).not.toContain(guidancePrefix(defaultStrings.accessGuidance));
   expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
 });
 

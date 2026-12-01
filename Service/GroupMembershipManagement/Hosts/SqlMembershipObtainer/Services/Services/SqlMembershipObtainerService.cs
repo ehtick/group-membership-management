@@ -27,7 +27,7 @@ namespace Services
         private readonly ILogger<SqlMembershipObtainerService> _logger;
         private readonly TelemetryClient _telemetryClient;
         private readonly bool _isSqlMembershipObtainerDryRunEnabled;
-        private readonly IDataFactoryService _dataFactoryService;
+        private readonly IAdfRunHistoryRepository _adfRunHistoryRepository;
 
         private enum Metric
         {
@@ -41,7 +41,7 @@ namespace Services
                                     ILogger<SqlMembershipObtainerService> logger,
                                     TelemetryClient telemetryClient,
                                     IDryRunValue dryRun,
-                                    IDataFactoryService dataFactoryService)
+                                    IAdfRunHistoryRepository adfRunHistoryRepository)
         {
             _blobStorageRepository = blobStorageRepository ?? throw new ArgumentNullException(nameof(blobStorageRepository));
             _syncJobStatusService = syncJobStatusService ?? throw new ArgumentNullException(nameof(syncJobStatusService));
@@ -50,7 +50,7 @@ namespace Services
             _telemetryClient = telemetryClient ?? throw new ArgumentNullException(nameof(telemetryClient));
             _sqlMembershipRepository = sqlMembershipRepository ?? throw new ArgumentNullException(nameof(sqlMembershipRepository));
             _isSqlMembershipObtainerDryRunEnabled = dryRun == null ? throw new ArgumentNullException(nameof(dryRun)) : dryRun.DryRunEnabled;
-            _dataFactoryService = dataFactoryService ?? throw new ArgumentNullException(nameof(dataFactoryService));
+            _adfRunHistoryRepository = adfRunHistoryRepository ?? throw new ArgumentNullException(nameof(adfRunHistoryRepository));
         }
         public async Task<MembershipFileResult> GetChildEntitiesAsync(string filter, int personnelNumber, string tableName, int depth, SyncJob syncJob, Guid targetOfficeGroupId, int currentPart, bool exclusionary)
         {
@@ -123,6 +123,208 @@ namespace Services
             return senderResponse;
         }
 
+        public async Task<bool> ManagerExistsAsync(int personnelNumber, string tableName, SyncJob syncJob, Guid targetOfficeGroupId)
+        {
+            try
+            {
+                return await _sqlMembershipRepository.ManagerExistsAsync(personnelNumber, tableName);
+            }
+            catch (SqlException ex)
+            {
+                var exceptionMessage = $"Sql Exception in SqlMembershipObtainer with RunId: {syncJob.RunId}, TargetOfficeGroupId: {targetOfficeGroupId}";
+                var ocSQLException = new SqlMembershipObtainerSQLException(exceptionMessage, ex, targetOfficeGroupId, syncJob.RunId);
+
+                _telemetryClient.TrackException(ocSQLException, new Dictionary<string, string>()
+                {
+                    {"TargetOfficeGroupId", targetOfficeGroupId.ToString() },
+                    {"RunId", syncJob.RunId.ToString() ?? string.Empty },
+                    {"Exception", ex.Message }
+                });
+
+                throw ocSQLException;
+            }
+        }
+
+        public async Task<SqlMembershipEvaluationResult> EvaluateMembershipAsync(
+            SqlMembershipEvaluationRequest request,
+            SyncJob syncJob,
+            Guid targetOfficeGroupId,
+            int currentPart)
+        {
+            if (request == null)
+            {
+                throw new ArgumentNullException(nameof(request));
+            }
+
+            if (syncJob == null)
+            {
+                throw new ArgumentNullException(nameof(syncJob));
+            }
+
+            try
+            {
+                var result =
+                    await _sqlMembershipRepository.EvaluateMembershipAsync(request);
+
+                _logger.RecordsRetrieved(
+                    result.UserObjectIds.Count + result.AgentObjectIds.Count,
+                    request.TableName);
+                _logger.MembershipEvaluationCompleted(
+                    syncJob.Id,
+                    syncJob.RunId,
+                    currentPart,
+                    request.AdfRunId,
+                    request.IdentityTypes.ToString(),
+                    FormatReferencedIdentityTypes(result.ReferencedIdentityTypes),
+                    result.SelectedHumanCount,
+                    result.UserObjectIds.Count,
+                    result.AgentObjectIds.Count);
+
+                if (result.SkippedAgentRowCount > 0)
+                {
+                    _logger.InvalidAgentObjectIdsSkipped(
+                        result.SkippedAgentRowCount,
+                        request.TableName,
+                        syncJob.Id,
+                        syncJob.RunId,
+                        currentPart,
+                        request.AdfRunId);
+                }
+
+                return result;
+            }
+            catch (SqlException exception)
+            {
+                TrackMembershipEvaluationFailure(
+                    exception,
+                    request,
+                    syncJob,
+                    targetOfficeGroupId,
+                    currentPart);
+
+                var exceptionMessage =
+                    $"Sql Exception in SqlMembershipObtainer with RunId: {syncJob.RunId}, TargetOfficeGroupId: {targetOfficeGroupId}";
+                var sqlMembershipException =
+                    new SqlMembershipObtainerSQLException(
+                        exceptionMessage,
+                        exception,
+                        targetOfficeGroupId,
+                        syncJob.RunId);
+
+                throw sqlMembershipException;
+            }
+            catch (Exception exception)
+            {
+                TrackMembershipEvaluationFailure(
+                    exception,
+                    request,
+                    syncJob,
+                    targetOfficeGroupId,
+                    currentPart);
+                throw;
+            }
+        }
+
+        public async Task<MembershipFileResult> UploadMembershipEvaluationAsync(
+            SqlMembershipEvaluationResult evaluation,
+            SyncJob syncJob,
+            Guid groupId,
+            int currentPart,
+            bool exclusionary)
+        {
+            if (evaluation == null)
+            {
+                throw new ArgumentNullException(nameof(evaluation));
+            }
+
+            var sourceMembers = new List<AzureADUser>(
+                evaluation.UserObjectIds.Count + evaluation.AgentObjectIds.Count);
+
+            // Each list is already distinct, so only an agent ID that is also a user ID can repeat.
+            var agentObjectIdsNotSelectedAsUsers = evaluation.AgentObjectIds.Count == 0
+                ? null
+                : new HashSet<Guid>(evaluation.AgentObjectIds);
+
+            foreach (var userObjectId in evaluation.UserObjectIds)
+            {
+                sourceMembers.Add(new AzureADUser { ObjectId = userObjectId });
+                agentObjectIdsNotSelectedAsUsers?.Remove(userObjectId);
+            }
+
+            if (agentObjectIdsNotSelectedAsUsers != null)
+            {
+                foreach (var agentObjectId in evaluation.AgentObjectIds)
+                {
+                    if (agentObjectIdsNotSelectedAsUsers.Contains(agentObjectId))
+                    {
+                        sourceMembers.Add(new AzureADUser { ObjectId = agentObjectId });
+                    }
+                }
+            }
+
+            return await UploadSourceMembersAsync(
+                sourceMembers,
+                syncJob,
+                groupId,
+                currentPart,
+                exclusionary);
+        }
+
+        private void TrackMembershipEvaluationFailure(
+            Exception exception,
+            SqlMembershipEvaluationRequest request,
+            SyncJob syncJob,
+            Guid targetOfficeGroupId,
+            int currentPart)
+        {
+            var identityTypes = request.IdentityTypes.ToString();
+
+            _logger.MembershipEvaluationFailed(
+                syncJob.Id,
+                syncJob.RunId,
+                currentPart,
+                request.AdfRunId,
+                identityTypes,
+                exception);
+            _telemetryClient.TrackException(
+                exception,
+                new Dictionary<string, string>
+                {
+                    ["JobId"] = syncJob.Id.ToString("D"),
+                    ["RunId"] =
+                        syncJob.RunId?.ToString("D") ?? string.Empty,
+                    ["SyncRunId"] =
+                        syncJob.RunId?.ToString("D") ?? string.Empty,
+                    ["CurrentPart"] = currentPart.ToString(),
+                    ["AdfRunId"] =
+                        request.AdfRunId?.ToString("D") ?? string.Empty,
+                    ["IdentityTypes"] = identityTypes,
+                    ["TargetOfficeGroupId"] =
+                        targetOfficeGroupId.ToString("D"),
+                });
+        }
+
+        private static string FormatReferencedIdentityTypes(
+            IReadOnlyCollection<IdentityType> referencedIdentityTypes)
+        {
+            if (referencedIdentityTypes.Count == 0)
+            {
+                return "none";
+            }
+
+            var orderedIdentityTypes = new[]
+            {
+                IdentityType.Users,
+                IdentityType.Agents,
+            };
+
+            return string.Join(
+                ",",
+                orderedIdentityTypes
+                    .Where(referencedIdentityTypes.Contains)
+                    .Select(identityType => identityType.ToString().ToLowerInvariant()));
+        }
+
         private void ThrowIfNullIdentityColumns(
             List<PersonEntity> entities, string tableName, SyncJob syncJob, Guid targetOfficeGroupId, bool isFilterPath)
         {
@@ -158,6 +360,11 @@ namespace Services
         public async Task<MembershipFileResult> UploadMembershipFileAsync(List<GraphProfileInformation> profiles, SyncJob syncJob, Guid groupId, int currentPart, bool exclusionary)
         {
             var sourceMembers = profiles.Select(x => new AzureADUser { ObjectId = Guid.Parse(x.Id) }).ToList();
+            return await UploadSourceMembersAsync(sourceMembers, syncJob, groupId, currentPart, exclusionary);
+        }
+
+        private async Task<MembershipFileResult> UploadSourceMembersAsync(List<AzureADUser> sourceMembers, SyncJob syncJob, Guid groupId, int currentPart, bool exclusionary)
+        {
             sourceMembers.Sort(CanonicalMemberComparer<AzureADUser>.Instance);
             var groupMemberToBeSent = new GroupMembership
             {
@@ -189,46 +396,15 @@ namespace Services
 
         public async Task<TableNameResult> GetTableNameAsync(Guid? runId, Guid? targetOfficeGroupId)
         {
-            var adfRunId = await GetADFRunIdAsync(runId);
-            var tableName = adfRunId.Replace("-", "");
-            var tableExists = await CheckIfTableExists(tableName, runId, targetOfficeGroupId);
-
-            if (tableExists)
-                _logger.TableNameExists(tableName);
-            else
-                _logger.TableNameDoesNotExist(tableName);
+            var adfRun = await _adfRunHistoryRepository.GetLatestAdfRunAsync(runId?.ToString("D"))
+                ?? throw new InvalidOperationException("No eligible ADF run is available; see the AdfRunHistoryRepository warning for the cause.");
+            var tableName = adfRun.GetTableName();
 
             return new TableNameResult
             {
-                TableName = tableExists ? tableName : "",
-                AdfRunId = ParseAdfRunIdGuid(adfRunId)
+                TableName = tableName,
+                AdfRunId = adfRun.AdfRunId
             };
-        }
-
-        private async Task<bool> CheckIfTableExists(string tableName, Guid? runId, Guid? targetOfficeGroupId)
-        {
-            bool tableExists = false;
-
-            try
-            {
-                tableExists = await _sqlMembershipRepository.CheckIfTableExistsAsync(tableName);
-            }
-            catch (SqlException ex)
-            {
-                var exceptionMessage = $"Sql Exception in SqlMembershipObtainer with RunId: {runId}, TargetOfficeGroupId: {targetOfficeGroupId}";
-                var ocSQLException = new SqlMembershipObtainerSQLException(exceptionMessage, ex, targetOfficeGroupId, runId);
-
-                _telemetryClient.TrackException(ocSQLException, new Dictionary<string, string>()
-                    {
-                        {"TargetOfficeGroupId", targetOfficeGroupId.ToString() },
-                        {"RunId", runId.ToString() },
-                        {"Exception", ex.Message }
-                    });
-
-                throw ocSQLException;
-            }
-
-            return tableExists;
         }
 
         public async Task UpdateSyncJobStatusToIdleAsync(SyncJob job)
@@ -269,22 +445,6 @@ namespace Services
             syncJob.Status = status.ToString();
 
             await _syncJobStatusService.UpdateJobStatusAsync(syncJob, status, history, functionName: "SqlMembershipObtainer");
-        }
-
-        private async Task<string> GetADFRunIdAsync(Guid? runId)
-        {
-            return await _dataFactoryService.GetMostRecentSucceededRunIdAsync(runId);
-        }
-
-        private Guid? ParseAdfRunIdGuid(string adfRunIdString)
-        {
-            if (Guid.TryParse(adfRunIdString, out var adfRunGuid))
-            {
-                return adfRunGuid;
-            }
-
-            _logger.LogWarning("AdfRunId is not a valid GUID: {AdfRunId}", adfRunIdString);
-            return null;
         }
     }
 }

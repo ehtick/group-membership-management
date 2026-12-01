@@ -9,80 +9,14 @@ namespace Services.AutoApprover.Helpers
 {
     internal static class JsonParser
     {
-        internal static List<Guid>? GetGroupMembershipSourceIds(string query)
-        {
-            try
-            {
-                var queryArray = JsonNode.Parse(query)?.AsArray();
-                if (queryArray == null || queryArray.Count == 0)
-                    return null;
-
-                var groupIds = new List<Guid>();
-
-                foreach (var item in queryArray)
-                {
-                    var sourceObject = item?.AsObject();
-                    if (sourceObject == null)
-                        return null;
-
-                    var typeValue = sourceObject["type"]?.GetValue<string>();
-                    if (typeValue != "GroupMembership")
-                        return null;
-
-                    var sourceValue = sourceObject["source"]?.GetValue<string>();
-                    if (string.IsNullOrEmpty(sourceValue) || !Guid.TryParse(sourceValue, out var groupId))
-                        return null;
-
-                    groupIds.Add(groupId);
-                }
-
-                return groupIds.Count > 0 ? groupIds : null;
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        internal static bool IsGroupMembershipOnlyQuery(string query)
-        {
-            try
-            {
-                var queryArray = JsonNode.Parse(query)?.AsArray();
-                if (queryArray == null || queryArray.Count == 0)
-                    return false;
-
-                foreach (var item in queryArray)
-                {
-                    var sourceObject = item?.AsObject();
-                    if (sourceObject == null)
-                        return false;
-
-                    var typeValue = sourceObject["type"]?.GetValue<string>();
-                    if (typeValue != "GroupMembership")
-                        return false;
-
-                    var sourceValue = sourceObject["source"]?.GetValue<string>();
-                    if (string.IsNullOrEmpty(sourceValue) || !Guid.TryParse(sourceValue, out _))
-                        return false;
-                }
-
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
         /// <summary>
         /// Strict-shape parser producing a heterogeneous list of source parts for the Per-Part Rule.
         /// Returns <c>false</c> (with an empty list) for the whole query on any shape failure, and
         /// reports which failure via <paramref name="failure"/> so the decline log can name the cause.
         /// A SQL part without a <c>manager.id</c> is a supported GMM query shape, so it parses
         /// successfully and is rejected individually by the evaluator rather than discarding the
-        /// whole query. Fields the rule does not consult (<c>filter</c>, <c>manager.depth</c>,
-        /// <c>exclusionary</c>) are ignored and never cause a parse failure.
+        /// whole query. <c>filter</c> is captured for sensitive-attribute screening only;
+        /// <c>manager.depth</c> and <c>exclusionary</c> are ignored and never cause a parse failure.
         /// </summary>
         internal static bool TryParseParts(string query, out List<SourcePart> parts, out QueryParseFailure failure)
         {
@@ -145,10 +79,21 @@ namespace Services.AutoApprover.Helpers
                         // which reports why that specific part is not eligible for auto-approval.
                         int? managerId = sqlSource["manager"]?.AsObject()?["id"]?.GetValue<int?>();
 
+                        // A non-string filter must not fail the parse; null means nothing to screen.
+                        string filter = null;
+                        try
+                        {
+                            filter = sqlSource["filter"]?.GetValue<string>();
+                        }
+                        catch (InvalidOperationException)
+                        {
+                        }
+
                         parts.Add(new SourcePart
                         {
                             Type = SourcePart.SqlMembershipType,
-                            ManagerId = managerId
+                            ManagerId = managerId,
+                            Filter = string.IsNullOrWhiteSpace(filter) ? null : filter
                         });
                     }
                     else
@@ -164,43 +109,6 @@ namespace Services.AutoApprover.Helpers
             {
                 parts = new List<SourcePart>();
                 failure = QueryParseFailure.MalformedJson;
-                return false;
-            }
-        }
-
-        internal static bool IsSingleSqlMembershipQueryWithManagerId(string query, int expectedManagerId)
-        {
-            try
-            {
-                var queryArray = JsonNode.Parse(query)?.AsArray();
-                if (queryArray == null || queryArray.Count != 1)
-                    return false;
-
-                var item = queryArray[0];
-                var sourceObject = item?.AsObject();
-                if (sourceObject == null)
-                    return false;
-
-                var typeValue = sourceObject["type"]?.GetValue<string>();
-                if (typeValue != "SqlMembership")
-                    return false;
-
-                var sourceValue = sourceObject["source"]?.AsObject();
-                if (sourceValue == null)
-                    return false;
-
-                var managerObject = sourceValue["manager"]?.AsObject();
-                if (managerObject == null)
-                    return false;
-
-                var managerIdValue = managerObject["id"]?.GetValue<int?>();
-                if (!managerIdValue.HasValue)
-                    return false;
-
-                return managerIdValue.Value == expectedManagerId;
-            }
-            catch
-            {
                 return false;
             }
         }

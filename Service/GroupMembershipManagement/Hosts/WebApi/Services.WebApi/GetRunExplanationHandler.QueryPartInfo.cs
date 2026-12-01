@@ -28,10 +28,7 @@ namespace Services
             public string? ManagerId { get; set; }
             public int? ManagerDepth { get; set; }
             public bool Exclusionary { get; set; }
-
-            public string Key => !string.IsNullOrEmpty(Source)
-                ? $"{Type}|{Source}"
-                : $"{Type}|{Index}";
+            public IdentityTypeSet? IdentityTypes { get; set; }
 
             public string FormatManagerScope() =>
                 ManagerId == null ? "none (filter-only, no hierarchy scope)"

@@ -6,6 +6,9 @@ param solutionAbbreviation string
 param tenantId string
 param functionAuthAppClientId string
 param enableFunctionAuthentication bool = false
+param deployAks bool = false
+@description('GMM service names that run on the AKS cluster when deployAks is true (the aksServices parameter, e.g. ["GroupMembershipObtainer", "JobTrigger"]). The WebApi Stop, Start and Reset operations manage these workloads.')
+param aksServices array = []
 param managedResourceGroupName string = ''
 param isManagedApplication bool = false
 param appConfigurationName string
@@ -43,9 +46,6 @@ param availableMessageSplitterSubscriptions array = [
   }
 ]
 
-//AzureUserReader
-param storageAccountSecretName string = 'adfStorageAccountName'
-
 // GraphUpdater
 param concurrentAddRequests int = 1
 param concurrentRemoveRequests int = 1
@@ -75,6 +75,9 @@ param resourcesVnetName string = ''
 // defaults below (union() overlay), so unspecified hosts keep their default.
 @description('Per-host Flex maximumInstanceCount overrides (host key -> cap). Only supplied keys override the defaults; unspecified hosts keep their default.')
 param maxInstanceCountOverrides object = {}
+
+@description('CRON expression controlling how often the DestinationAttributesUpdater timer trigger runs.')
+param destinationAttributesUpdaterSchedule string = '0 0 */12 * * *'
 
 var defaultMaxInstanceCounts = {
   agentReader: 4
@@ -207,6 +210,7 @@ module destinationAttributesUpdaterComputeResources '../Service/GroupMembershipM
     dataKeyVaultResourceGroup: dataResourceGroupName
     setRBACPermissions: setRBACPermissions
     featureFlags: featureFlags
+    destinationAttributesUpdaterSchedule: destinationAttributesUpdaterSchedule
   }
   dependsOn: [
     destinationAttributesUpdaterDataResources
@@ -597,7 +601,6 @@ module azureUserReaderComputeResources '../Service/GroupMembershipManagement/Hos
     tenantId: tenantId
     prereqsKeyVaultResourceGroup: prereqsResourceGroupName
     dataKeyVaultResourceGroup: dataResourceGroupName
-    storageAccountSecretName: storageAccountSecretName
     setRBACPermissions: setRBACPermissions
     featureFlags: featureFlags
     functionAuthAppClientId: functionAuthAppClientId
@@ -983,6 +986,8 @@ module webApiComputeResources '../Service/GroupMembershipManagement/Hosts/WebApi
     featureFlags: featureFlags
     skipNetworkingDeployment: skipNetworkingDeployment
     enableFunctionAuthentication: enableFunctionAuthentication
+    deployAks: deployAks
+    aksServices: aksServices
   }
   dependsOn: [
     sqlMembershipObtainerComputeResources

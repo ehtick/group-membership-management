@@ -1,6 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using Models;
+using System.Collections.Generic;
+using System.Linq;
+
 namespace Services.AutoApprover.Helpers
 {
     /// <summary>
@@ -20,6 +24,9 @@ namespace Services.AutoApprover.Helpers
 
         // SQL parts only — from source.manager.id.
         public int? ManagerId { get; set; }
+
+        /// <summary>SQL parts only — from <c>source.filter</c>. Whitespace-only filters become null.</summary>
+        public string Filter { get; set; }
 
         /// <summary>
         /// Readable identifier for this part's source, surfaced on rejection logs so an operator can
@@ -51,7 +58,31 @@ namespace Services.AutoApprover.Helpers
         EmployeeId_Missing,
         Group_LookupFailed,
         Owner_LookupFailed,
-        Sql_NoManagerId
+        Sql_NoManagerId,
+        Manager_Identity_Unresolved,
+        Assistant_Lookup_Unavailable,
+        Requestor_Not_Assistant,
+
+        /// <summary>A GroupMembership part whose group-based path is switched off.</summary>
+        Group_Path_Disabled,
+
+        /// <summary>A SqlMembership part with every SQL path switched off.</summary>
+        Sql_Paths_Disabled,
+
+        /// <summary>A SqlMembership part whose filter references an attribute marked Sensitive.</summary>
+        Sensitive_Filter,
+
+        /// <summary>The Sensitive attribute list could not be read, so no filter can be cleared.</summary>
+        Sensitive_List_Unavailable,
+
+        /// <summary>The configured-attribute path is on, but its configuration or the requestor's data could not be read.</summary>
+        Configured_Rule_Unavailable,
+
+        /// <summary>The requestor's attribute values do not match the configured-attribute values.</summary>
+        Configured_Values_Mismatch,
+
+        /// <summary>The requestor is not within the configured number of levels below the manager.</summary>
+        Configured_Not_In_Manager_Chain
     }
 
     /// <summary>
@@ -79,14 +110,31 @@ namespace Services.AutoApprover.Helpers
     internal readonly struct PartRejection
     {
         public PartRejection(SourcePartRejectionReason reason, string details)
+            : this(reason, reason.ToString(), details)
+        {
+        }
+
+        private PartRejection(SourcePartRejectionReason reason, string reasonText, string details)
         {
             Reason = reason;
+            ReasonText = reasonText;
             Details = details;
         }
 
         public SourcePartRejectionReason Reason { get; }
 
+        /// <summary>The reason name logged; comma-separated when several paths failed.</summary>
+        public string ReasonText { get; }
+
         public string Details { get; }
+
+        /// <summary>One rejection listing every failed path's reason and detail, in path order.</summary>
+        public static PartRejection Combine(IReadOnlyList<PartRejection> failures) =>
+            failures.Count == 1
+                ? failures[0]
+                : new PartRejection(failures[0].Reason,
+                    string.Join(",", failures.Select(f => f.ReasonText)),
+                    string.Join("; ", failures.Select(f => f.Details)));
     }
 
     /// <summary>
@@ -95,8 +143,58 @@ namespace Services.AutoApprover.Helpers
     /// </summary>
     internal sealed class PartApprovalMix
     {
-        public int SqlApproved;
+        // Counted separately so an operator can tell which path approved a part.
+        public int SqlManagerSelf;
+        public int SqlAssistant;
+        public int SqlConfigured;
         public int GroupPublic;
         public int GroupOwner;
+    }
+
+    /// <summary>The admin-curated Sensitive attribute list, read at most once per submission.</summary>
+    internal sealed class SensitiveAttributeCache
+    {
+        public bool Loaded;
+        public bool Failed;
+        public List<string> Names = new List<string>();
+    }
+
+    /// <summary>Whether Sensitive-attribute screening runs on each SqlMembership path.</summary>
+    internal readonly record struct PathScreening(bool OrgLeader, bool LeaderAssistant, bool ConfiguredAttribute)
+    {
+        public bool Any => OrgLeader || LeaderAssistant || ConfiguredAttribute;
+    }
+
+    /// <summary>The configured-attribute rule's settings and chain results, cached per submission.</summary>
+    internal sealed class ConfiguredAttributeState
+    {
+        public bool Loaded;
+        public string UnavailableReason;
+        public int RequestorEmployeeId;
+        public bool ValuesMatch;
+        public int MaxDepth;
+        public Dictionary<int, bool> InManagerOrg { get; } = new();
+    }
+
+    /// <summary>Outcome of reading a leader's published assistants; only Resolved is authoritative.</summary>
+    internal enum AssistantLookupStatus
+    {
+        Resolved,
+        LeaderUnresolved,
+        Unavailable
+    }
+
+    internal readonly struct AssistantLookup
+    {
+        public AssistantLookup(AssistantLookupStatus status, List<AzureADUser> assistants)
+        {
+            Status = status;
+            Assistants = assistants;
+        }
+
+        public AssistantLookupStatus Status { get; }
+
+        /// <summary>Populated only when <see cref="Status"/> is <see cref="AssistantLookupStatus.Resolved"/>.</summary>
+        public List<AzureADUser> Assistants { get; }
     }
 }

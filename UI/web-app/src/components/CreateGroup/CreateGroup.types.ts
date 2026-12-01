@@ -3,10 +3,14 @@
 
 import { type IStyle, type IStyleFunctionOrObject, type ITheme } from '@fluentui/react';
 import type React from 'react';
+import { NewGroupType } from '../../models/NewGroupType';
 
 export interface ICreateGroupStyles {
   root: IStyle;
   textField: IStyle;
+  alias: IStyle;
+  help: IStyle;
+  label: IStyle;
 }
 
 export interface ICreateGroupStyleProps {
@@ -24,5 +28,7 @@ export interface ICreateGroupProps extends React.AllHTMLAttributes<HTMLDivElemen
    * Call to provide customized styling that will layer on top of the variant rules.
    */
   styles?: IStyleFunctionOrObject<ICreateGroupStyleProps, ICreateGroupStyles>;
-  onGroupCreated: (groupName: string, groupAlias: string) => void;
+  groupType: NewGroupType;
+  onDismiss: () => void;
+  onGroupCreated: (groupName: string, groupAlias: string, groupType: NewGroupType, description: string) => void | Promise<void>;
 };

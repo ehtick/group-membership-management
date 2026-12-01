@@ -274,7 +274,7 @@ namespace Hosts.WebApi
         public static partial void CopilotUnknownToolRequested(this ILogger logger, string functionName);
 
         [LoggerMessage(EventId = 93104, Level = LogLevel.Warning,
-            Message = "HR DB services (ISqlMembershipRepository/IDataFactoryRepository) unavailable")]
+            Message = "HR DB services (ISqlMembershipRepository/IAdfRunHistoryRepository) unavailable")]
         public static partial void CopilotHrDbServicesUnavailable(this ILogger logger);
 
         [LoggerMessage(EventId = 93105, Level = LogLevel.Warning,
@@ -312,6 +312,14 @@ namespace Hosts.WebApi
         [LoggerMessage(EventId = 93113, Level = LogLevel.Information,
             Message = "Copilot operations applied: Added={Added}, Removed={Removed}, Replaced={Replaced}, RejectedTargets={RejectedTargets}, PreservedUnsupported={PreservedUnsupported}, ConversationId={ConversationId}")]
         public static partial void CopilotOperationsApplied(this ILogger logger, int added, int removed, int replaced, int rejectedTargets, int preservedUnsupported, string conversationId);
+
+        [LoggerMessage(EventId = 93114, Level = LogLevel.Warning,
+            Message = "Failed to resolve logged-in user context for Copilot; continuing without Graph profile details")]
+        public static partial void CopilotUserContextResolveFailed(this ILogger logger, Exception exception);
+
+        [LoggerMessage(EventId = 93115, Level = LogLevel.Warning,
+            Message = "Copilot requires a separate org-leader confirmation; ConversationId={ConversationId}")]
+        public static partial void CopilotOrgLeaderConfirmationRequired(this ILogger logger, string conversationId);
 
         // ── OperationsBackgroundService (92000-92099) ──
 
@@ -571,6 +579,72 @@ namespace Hosts.WebApi
             Message = "Getting websites...")]
         public static partial void GettingWebsites(this ILogger logger);
 
+        [LoggerMessage(EventId = 93211, Level = LogLevel.Information,
+            Message = "{WebsiteName} left stopped because it runs on AKS.")]
+        public static partial void WebsiteKeptStoppedOnAks(this ILogger logger, string websiteName);
+
+        [LoggerMessage(EventId = 93212, Level = LogLevel.Warning,
+            Message = "No website named {WebsiteName} was found for AKS service {ServiceName}.")]
+        public static partial void AksServiceWebsiteNotFound(this ILogger logger, string serviceName, string websiteName);
+
+        // ── AksWorkloadService (93300-93349) ──
+
+        [LoggerMessage(EventId = 93300, Level = LogLevel.Information,
+            Message = "AKS cluster {ClusterName} not found; no AKS workloads to manage.")]
+        public static partial void AksClusterNotFound(this ILogger logger, string clusterName);
+
+        [LoggerMessage(EventId = 93301, Level = LogLevel.Information,
+            Message = "AKS cluster {ClusterName} is stopped; no AKS workloads to manage.")]
+        public static partial void AksClusterStopped(this ILogger logger, string clusterName);
+
+        [LoggerMessage(EventId = 93302, Level = LogLevel.Information,
+            Message = "No Deployments found in namespace {NamespaceName}.")]
+        public static partial void AksNoDeployments(this ILogger logger, string namespaceName);
+
+        [LoggerMessage(EventId = 93303, Level = LogLevel.Information,
+            Message = "Scaling Deployment {DeploymentName} in namespace {NamespaceName} to {Replicas} replicas.")]
+        public static partial void AksDeploymentScaling(this ILogger logger, string deploymentName, string namespaceName, int replicas);
+
+        [LoggerMessage(EventId = 93304, Level = LogLevel.Warning,
+            Message = "Pod count for {DeploymentName} is unknown, not zero; retrying.")]
+        public static partial void AksPodCountUnknown(this ILogger logger, string deploymentName, Exception exception);
+
+        [LoggerMessage(EventId = 93305, Level = LogLevel.Information,
+            Message = "Deployment {DeploymentName} has no pods.")]
+        public static partial void AksDeploymentScaledToZero(this ILogger logger, string deploymentName);
+
+        [LoggerMessage(EventId = 93306, Level = LogLevel.Information,
+            Message = "Deployment {DeploymentName} is ready and stayed stable for {StabilitySeconds} seconds.")]
+        public static partial void AksDeploymentReady(this ILogger logger, string deploymentName, int stabilitySeconds);
+
+        [LoggerMessage(EventId = 93307, Level = LogLevel.Warning,
+            Message = "Could not scale Deployment {DeploymentName} back to 0 after its start failed; its replica count is UNKNOWN.")]
+        public static partial void AksStartRollbackFailed(this ILogger logger, string deploymentName, Exception exception);
+
+        [LoggerMessage(EventId = 93308, Level = LogLevel.Information,
+            Message = "Deployment {DeploymentName} is already running with {ReadyReplicas} ready replicas; leaving it as is.")]
+        public static partial void AksDeploymentAlreadyRunning(this ILogger logger, string deploymentName, int readyReplicas);
+
+        [LoggerMessage(EventId = 93309, Level = LogLevel.Information,
+            Message = "Pausing KEDA ScaledObject {ScaledObjectName} at zero replicas to stop autoscaled Deployment {DeploymentName}.")]
+        public static partial void AksScaledObjectPausing(this ILogger logger, string deploymentName, string scaledObjectName);
+
+        [LoggerMessage(EventId = 93310, Level = LogLevel.Information,
+            Message = "Autoscaled Deployment {DeploymentName} stayed paused at zero, with no scaling HPA and no pods, for {ObservationSeconds} seconds.")]
+        public static partial void AksScaledObjectStopped(this ILogger logger, string deploymentName, int observationSeconds);
+
+        [LoggerMessage(EventId = 93311, Level = LogLevel.Information,
+            Message = "Resuming KEDA ScaledObject {ScaledObjectName} to start autoscaled Deployment {DeploymentName}.")]
+        public static partial void AksScaledObjectResuming(this ILogger logger, string deploymentName, string scaledObjectName);
+
+        [LoggerMessage(EventId = 93312, Level = LogLevel.Information,
+            Message = "Autoscaled Deployment {DeploymentName} is active with {ReadyReplicas} ready replicas and stayed stable for {StabilitySeconds} seconds.")]
+        public static partial void AksAutoscaledDeploymentReady(this ILogger logger, string deploymentName, int readyReplicas, int stabilitySeconds);
+
+        [LoggerMessage(EventId = 93313, Level = LogLevel.Warning,
+            Message = "Scaling state of autoscaled Deployment {DeploymentName} is unknown, not stopped; retrying.")]
+        public static partial void AksScalingStateUnknown(this ILogger logger, string deploymentName, Exception exception);
+
         // ── SqlMembership handlers (91700-91799) ──
 
         [LoggerMessage(EventId = 91700, Level = LogLevel.Warning,
@@ -729,5 +803,11 @@ namespace Hosts.WebApi
         [LoggerMessage(EventId = 91626, Level = LogLevel.Error,
             Message = "Failed to revert sync job {SyncJobId} to PendingReview after auto-approver enqueue failure; the job may remain stuck in PendingAutoApproval")]
         public static partial void AutoApproverRevertToPendingReviewFailed(this ILogger logger, Guid syncJobId, Exception exception);
+
+        // EventId 91627 retired: configuration approvals are now recorded by AutoApprover.
+
+        [LoggerMessage(EventId = 91629, Level = LogLevel.Information,
+            Message = "Configuration-only update to sync job {SyncJobId} saved with status {Status} unchanged; no auto-approval performed")]
+        public static partial void ConfigurationUpdateStatusPreserved(this ILogger logger, Guid syncJobId, string status);
     }
 }

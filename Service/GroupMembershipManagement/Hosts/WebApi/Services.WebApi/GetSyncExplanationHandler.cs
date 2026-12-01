@@ -27,8 +27,8 @@ namespace Services
 Given context about a sync run and a specific user, explain in 1-2 sentences why the user was added to or removed from the group during this sync.
 
 GMM syncs membership from source parts into a destination group. A sync job's configuration (its ""query"") is a list of source parts, each of which can be:
-- A **GroupMembership** source: includes or excludes members of another Entra ID group.
-- A **SqlMembership** source: includes or excludes employees matching an HR data filter (e.g., Building, Department).
+- A **GroupMembership** source: includes or excludes people, agent users, or both from another Entra ID group.
+- A **SqlMembership** source: includes or excludes employees matching an HR data filter (e.g., Building, Department). Its identity types can instead select the AI agents those employees own, or both.
 - A **PlaceMembership** source: includes or excludes users returned by a Microsoft Graph query with applied filters (e.g., users associated with a specific place or location).
 - A **GroupOwnership** source: includes or excludes owners of a specified Entra ID group.
 - A **TeamsChannelMembership** source: includes or excludes members of a Microsoft Teams channel.
@@ -43,6 +43,12 @@ When explaining, use the most specific explanation that fits the data. Follow th
 4. **Exclusionary part added**: ""This user was removed because a new exclusion rule was added on [date] that excludes employees where [criteria], and they match that exclusion.""
 5. **User attribute changed (no config change)**: ""This user was removed because their [attribute] changed from [old value] to [new value], which no longer matches the filter criteria [filter].""
 6. **No config change, user matches filter**: ""This user was added because their current attributes match the sync filter criteria.""
+7. **Identity types changed**:
+   - For a GroupMembership source, describe the direct group-member selection in the configuration diff: people, agent users, or both. For example: ""This member was added because the rule for the source group was changed on [date] from only people to only agent users, and they are an agent user in that group."" Never describe a group source as an HR rule or say its agent users are owned by matching employees.
+   - For a SqlMembership source, use: ""This member was removed because the HR rule was changed on [date] from [previous identity types] to [new identity types], and they are not an employee in the HR data."" For an addition: ""This member was added because the HR rule was changed on [date] from [previous identity types] to [new identity types], and they are not an employee in the HR data, so they were included as an AI agent that a matching employee owns.""
+8. **AI agent included by a SqlMembership source (no identity type change)**: ""This member was added because the HR rule includes the AI agents that employees matching [filter] own, and they are not an employee in the HR data."" Never use this pattern for GroupMembership or any other non-SQL source.
+
+Use pattern 8, or the SqlMembership addition form of pattern 7, only for a SqlMembership source when the user is not found in the HR data and the rule in effect includes AI agents.
 
 Always reference specific dates, attribute names, and values from the provided data when available.
 Use only the provided data. If you cannot determine the reason with reasonable confidence, say ""The specific reason could not be determined from the available data.""";
@@ -52,7 +58,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
         private readonly ISyncJobHistoryRepository _syncJobHistoryRepository;
         private readonly ISyncJobChangeRepository _syncJobChangeRepository;
         private readonly IBlobStorageRepository _blobStorageRepository;
-        private readonly IDataFactoryRepository _dataFactoryRepository;
+        private readonly IAdfRunHistoryRepository _adfRunHistoryRepository;
         private readonly ISqlMembershipRepository _sqlMembershipRepository;
         private readonly IDatabaseSqlMembershipSourcesRepository _databaseSqlMembershipSourcesRepository;
         private readonly IGraphGroupRepository _graphGroupRepository;
@@ -65,7 +71,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
             ISyncJobHistoryRepository syncJobHistoryRepository,
             ISyncJobChangeRepository syncJobChangeRepository,
             IBlobStorageRepository blobStorageRepository,
-            IDataFactoryRepository dataFactoryRepository,
+            IAdfRunHistoryRepository adfRunHistoryRepository,
             ISqlMembershipRepository sqlMembershipRepository,
             IDatabaseSqlMembershipSourcesRepository databaseSqlMembershipSourcesRepository,
             IGraphGroupRepository graphGroupRepository,
@@ -77,7 +83,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
             _syncJobHistoryRepository = syncJobHistoryRepository ?? throw new ArgumentNullException(nameof(syncJobHistoryRepository));
             _syncJobChangeRepository = syncJobChangeRepository ?? throw new ArgumentNullException(nameof(syncJobChangeRepository));
             _blobStorageRepository = blobStorageRepository ?? throw new ArgumentNullException(nameof(blobStorageRepository));
-            _dataFactoryRepository = dataFactoryRepository ?? throw new ArgumentNullException(nameof(dataFactoryRepository));
+            _adfRunHistoryRepository = adfRunHistoryRepository ?? throw new ArgumentNullException(nameof(adfRunHistoryRepository));
             _sqlMembershipRepository = sqlMembershipRepository ?? throw new ArgumentNullException(nameof(sqlMembershipRepository));
             _databaseSqlMembershipSourcesRepository = databaseSqlMembershipSourcesRepository ?? throw new ArgumentNullException(nameof(databaseSqlMembershipSourcesRepository));
             _graphGroupRepository = graphGroupRepository ?? throw new ArgumentNullException(nameof(graphGroupRepository));
@@ -130,11 +136,14 @@ Use only the provided data. If you cannot determine the reason with reasonable c
                     return response;
                 }
 
-                var configChanges = await GetRecentConfigChangesAsync(request.SyncJobId, runHistory);
-                var configDiff = await GetConfigurationDiffAsync(request.SyncJobId, runHistory);
-                var userAttributes = await GetUserAttributesForPromptAsync(syncJob.Query, request.UserObjectId, runHistory.AdfRunId);
+                // JobTrigger sends the job's rule with the run when it starts it, so edits made after the start did not affect this run.
+                var runStart = GetRunExplanationHandler.GetRunConfigCutoff(runHistory);
+                var configChanges = await GetRecentConfigChangesAsync(request.SyncJobId, runStart);
+                var (configDiff, queryAtRunStart) = await GetConfigurationDiffAsync(request.SyncJobId, runStart);
+                var queryInEffect = queryAtRunStart ?? syncJob.Query;
+                var userAttributes = await GetUserAttributesForPromptAsync(queryInEffect, request.UserObjectId, runHistory.AdfRunId);
 
-                var userPrompt = BuildUserPrompt(request, runHistory, syncJob.Query, membershipChange.Value, configChanges, configDiff, userAttributes);
+                var userPrompt = BuildUserPrompt(request, runHistory, queryInEffect, membershipChange.Value, configChanges, configDiff, userAttributes);
                 var explanation = await _openAIService.GetCompletionAsync(SystemPrompt, userPrompt);
 
                 response.Explanation = string.IsNullOrWhiteSpace(explanation) ? FallbackExplanation : explanation.Trim();
@@ -313,7 +322,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
             catch (InvalidOperationException) { return null; }
         }
 
-        private async Task<string> GetRecentConfigChangesAsync(Guid syncJobId, Models.SyncJobHistory.SyncJobHistory runHistory)
+        private async Task<string> GetRecentConfigChangesAsync(Guid syncJobId, DateTime runStart)
         {
             try
             {
@@ -324,12 +333,10 @@ Use only the provided data. If you cannot determine the reason with reasonable c
                 if (changesPage?.Items == null || !changesPage.Items.Any())
                     return "None";
 
-                var runTime = runHistory.EndTime ?? runHistory.StartTime ?? runHistory.UpdatedAt;
-                var windowStart = runTime.AddDays(-1);
-                var windowEnd = runTime.AddHours(1);
+                var windowStart = runStart.AddDays(-1);
 
                 var nearbyChanges = changesPage.Items
-                    .Where(c => c.ChangeTime >= windowStart && c.ChangeTime <= windowEnd)
+                    .Where(c => c.ChangeTime >= windowStart && c.ChangeTime <= runStart)
                     .ToList();
 
                 if (!nearbyChanges.Any())
@@ -408,22 +415,25 @@ Use only the provided data. If you cannot determine the reason with reasonable c
             }
         }
 
-        private async Task<string> GetConfigurationDiffAsync(Guid syncJobId, Models.SyncJobHistory.SyncJobHistory runHistory)
+        // Returns the configuration history for the prompt and the rule saved by the last configuration change at or before
+        // the run started. That rule is null when no change was recorded or the change has no rule.
+        private async Task<(string Description, string? QueryAtRunStart)> GetConfigurationDiffAsync(Guid syncJobId, DateTime runStart)
         {
+            string? currentQuery = null;
             try
             {
-                var runTime = runHistory.EndTime ?? runHistory.StartTime ?? runHistory.UpdatedAt;
                 var recentChanges = await _syncJobChangeRepository.GetRecentConfigChangesBySyncJobIdAsync(
-                    syncJobId, runTime, count: 2);
+                    syncJobId, runStart, count: 0);
 
-                if (recentChanges == null || recentChanges.Count == 0)
-                    return "No configuration changes found.";
+                var comparison = ConfigurationChangeHistory.Analyze(
+                    recentChanges,
+                    change => ExtractQueryFromChangeDetails(change.ChangeDetails));
+                if (!ConfigurationChangeHistory.HasChangeEvidence(comparison))
+                    return ("No configuration changes found.", comparison?.CurrentQuery);
 
-                var currentChange = recentChanges[0];
-                var currentQuery = ExtractQueryFromChangeDetails(currentChange.ChangeDetails);
-                var previousQuery = recentChanges.Count > 1
-                    ? ExtractQueryFromChangeDetails(recentChanges[1].ChangeDetails)
-                    : null;
+                var currentChange = comparison.CurrentLayoutStart;
+                currentQuery = comparison.CurrentQuery;
+                var previousQuery = comparison.PreviousQuery;
 
                 var sb = new StringBuilder();
                 sb.AppendLine($"Last configuration change on {currentChange.ChangeTime:yyyy-MM-dd} by {currentChange.ChangedByDisplayName ?? "system"} ({currentChange.ChangeReason}):");
@@ -440,7 +450,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
                         sb.Append(structuralDiff);
                     }
                 }
-                else if (previousQuery != null)
+                else if (comparison.HasPriorSnapshot)
                 {
                     sb.AppendLine($"Configuration (unchanged): {currentQuery ?? "None"}");
                 }
@@ -449,12 +459,12 @@ Use only the provided data. If you cannot determine the reason with reasonable c
                     sb.AppendLine($"Initial configuration: {currentQuery ?? "None"}");
                 }
 
-                return sb.ToString().TrimEnd();
+                return (sb.ToString().TrimEnd(), currentQuery);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to load configuration diff for SyncJob {SyncJobId}", syncJobId);
-                return "Unable to retrieve configuration history.";
+                return ("Unable to retrieve configuration history.", currentQuery);
             }
         }
 
@@ -467,79 +477,196 @@ Use only the provided data. If you cannot determine the reason with reasonable c
                 return string.Empty;
 
             var sb = new StringBuilder();
+            var comparison = MatchQueryParts(
+                previousParts ?? new List<QueryPartInfo>(),
+                currentParts ?? new List<QueryPartInfo>());
 
-            var previousByKey = (previousParts ?? new List<QueryPartInfo>())
-                .ToDictionary(p => p.Key, p => p);
-            var currentByKey = (currentParts ?? new List<QueryPartInfo>())
-                .ToDictionary(p => p.Key, p => p);
-
-            // Parts added
-            foreach (var kvp in currentByKey)
+            foreach (var part in comparison.Added)
             {
-                if (!previousByKey.ContainsKey(kvp.Key))
+                var role = part.Exclusionary ? "exclusionary" : "inclusionary";
+                if (part.Type.Equals("GroupMembership", StringComparison.OrdinalIgnoreCase))
                 {
-                    var part = kvp.Value;
-                    var role = part.Exclusionary ? "exclusionary" : "inclusionary";
-                    if (part.Type.Equals("GroupMembership", StringComparison.OrdinalIgnoreCase))
-                    {
-                        sb.AppendLine($"- New {role} group source added: {part.Source}");
-                    }
-                    else if (part.Type.Equals("SqlMembership", StringComparison.OrdinalIgnoreCase))
-                    {
-                        sb.AppendLine($"- New {role} HR/SQL filter source added: {part.Filter ?? "no filter"}");
-                    }
-                    else
-                    {
-                        sb.AppendLine($"- New {role} source added (type: {part.Type}): {part.Source}");
-                    }
+                    sb.AppendLine(
+                        $"- New {role} group source added: {part.Source} " +
+                        $"(selecting {GetRunExplanationHandler.DescribeIdentitySelection(part.IdentityTypes, part.Type)})");
+                }
+                else if (part.Type.Equals("SqlMembership", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine($"- New {role} HR/SQL filter source added: {part.Filter ?? "no filter"}");
+                }
+                else
+                {
+                    sb.AppendLine($"- New {role} source added (type: {part.Type}): {part.Source}");
                 }
             }
 
-            // Parts removed
-            foreach (var kvp in previousByKey)
+            foreach (var part in comparison.Removed)
             {
-                if (!currentByKey.ContainsKey(kvp.Key))
+                var role = part.Exclusionary ? "exclusionary" : "inclusionary";
+                var roleLabel =
+                    char.ToUpperInvariant(role[0]) + role.Substring(1);
+                if (part.Type.Equals("GroupMembership", StringComparison.OrdinalIgnoreCase))
                 {
-                    var part = kvp.Value;
-                    var role = part.Exclusionary ? "exclusionary" : "inclusionary";
-                    if (part.Type.Equals("GroupMembership", StringComparison.OrdinalIgnoreCase))
-                    {
-                        sb.AppendLine($"- {role.Substring(0, 1).ToUpper() + role.Substring(1)} group source removed: {part.Source}");
-                    }
-                    else if (part.Type.Equals("SqlMembership", StringComparison.OrdinalIgnoreCase))
-                    {
-                        sb.AppendLine($"- {role.Substring(0, 1).ToUpper() + role.Substring(1)} HR/SQL filter source removed: {part.Filter ?? "no filter"}");
-                    }
-                    else
-                    {
-                        sb.AppendLine($"- {role.Substring(0, 1).ToUpper() + role.Substring(1)} source removed (type: {part.Type}): {part.Source}");
-                    }
+                    sb.AppendLine(
+                        $"- {roleLabel} group source removed: {part.Source} " +
+                        $"(selected {GetRunExplanationHandler.DescribeIdentitySelection(part.IdentityTypes, part.Type)})");
+                }
+                else if (part.Type.Equals("SqlMembership", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.AppendLine($"- {roleLabel} HR/SQL filter source removed: {part.Filter ?? "no filter"}");
+                }
+                else
+                {
+                    sb.AppendLine($"- {roleLabel} source removed (type: {part.Type}): {part.Source}");
                 }
             }
 
-            // Parts modified (same key but different properties)
-            foreach (var kvp in currentByKey)
+            foreach (var match in comparison.Matched)
             {
-                if (previousByKey.TryGetValue(kvp.Key, out var prevPart))
+                var prevPart = match.Previous;
+                var currPart = match.Current;
+
+                if (prevPart.Exclusionary != currPart.Exclusionary)
                 {
-                    var currPart = kvp.Value;
+                    var oldRole = prevPart.Exclusionary ? "exclusionary" : "inclusionary";
+                    var newRole = currPart.Exclusionary ? "exclusionary" : "inclusionary";
+                    sb.AppendLine($"- Source {currPart.Source ?? currPart.Filter ?? currPart.Type} changed from {oldRole} to {newRole}");
+                }
 
-                    if (prevPart.Exclusionary != currPart.Exclusionary)
-                    {
-                        var oldRole = prevPart.Exclusionary ? "exclusionary" : "inclusionary";
-                        var newRole = currPart.Exclusionary ? "exclusionary" : "inclusionary";
-                        sb.AppendLine($"- Source {currPart.Source ?? currPart.Filter ?? currPart.Type} changed from {oldRole} to {newRole}");
-                    }
+                if (!EqualsNormalized(prevPart.Filter, currPart.Filter))
+                {
+                    sb.AppendLine($"- Filter changed from \"{prevPart.Filter ?? "none"}\" to \"{currPart.Filter ?? "none"}\"");
+                }
 
-                    if (!string.Equals(prevPart.Filter?.Trim(), currPart.Filter?.Trim(), StringComparison.OrdinalIgnoreCase))
-                    {
-                        sb.AppendLine($"- Filter changed from \"{prevPart.Filter ?? "none"}\" to \"{currPart.Filter ?? "none"}\"");
-                    }
+                if (prevPart.IdentityTypes != currPart.IdentityTypes)
+                {
+                    var previousSelection = GetRunExplanationHandler.DescribeIdentitySelection(
+                        prevPart.IdentityTypes,
+                        prevPart.Type);
+                    var currentSelection = GetRunExplanationHandler.DescribeIdentitySelection(
+                        currPart.IdentityTypes,
+                        currPart.Type);
+                    sb.AppendLine($"- Identity types changed from {previousSelection} to {currentSelection}");
                 }
             }
 
             return sb.ToString();
         }
+
+        private static QueryPartComparison MatchQueryParts(
+            IReadOnlyList<QueryPartInfo> previousParts,
+            IReadOnlyList<QueryPartInfo> currentParts)
+        {
+            var unmatchedPrevious = previousParts.ToList();
+            var unmatchedCurrent = currentParts.ToList();
+            var matched = new List<QueryPartMatch>();
+
+            foreach (var currentPart in currentParts)
+            {
+                var previousPart = unmatchedPrevious.FirstOrDefault(
+                    candidate => AreSemanticallyEqual(candidate, currentPart));
+                if (previousPart == null)
+                {
+                    continue;
+                }
+
+                matched.Add(new QueryPartMatch(previousPart, currentPart));
+                unmatchedPrevious.Remove(previousPart);
+                unmatchedCurrent.Remove(currentPart);
+            }
+
+            foreach (var currentPart in unmatchedCurrent.ToList())
+            {
+                var previousPart = unmatchedPrevious
+                    .Where(candidate => HasSameBaseIdentity(candidate, currentPart))
+                    .OrderByDescending(candidate =>
+                        GetStructuralSimilarity(candidate, currentPart))
+                    .ThenBy(candidate =>
+                        Math.Abs(candidate.Index - currentPart.Index))
+                    .FirstOrDefault();
+                if (previousPart == null)
+                {
+                    continue;
+                }
+
+                matched.Add(new QueryPartMatch(previousPart, currentPart));
+                unmatchedPrevious.Remove(previousPart);
+                unmatchedCurrent.Remove(currentPart);
+            }
+
+            return new QueryPartComparison(
+                matched.OrderBy(match => match.Current.Index).ToList(),
+                unmatchedCurrent.OrderBy(part => part.Index).ToList(),
+                unmatchedPrevious.OrderBy(part => part.Index).ToList());
+        }
+
+        private static bool AreSemanticallyEqual(
+            QueryPartInfo previousPart,
+            QueryPartInfo currentPart) =>
+            HasSameBaseIdentity(previousPart, currentPart)
+            && EqualsNormalized(previousPart.Filter, currentPart.Filter)
+            && previousPart.Exclusionary == currentPart.Exclusionary
+            && previousPart.IdentityTypes == currentPart.IdentityTypes;
+
+        private static bool HasSameBaseIdentity(
+            QueryPartInfo previousPart,
+            QueryPartInfo currentPart)
+        {
+            if (!string.Equals(
+                previousPart.Type,
+                currentPart.Type,
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var previousHasSource =
+                !string.IsNullOrWhiteSpace(previousPart.Source);
+            var currentHasSource =
+                !string.IsNullOrWhiteSpace(currentPart.Source);
+            return !previousHasSource && !currentHasSource
+                || previousHasSource
+                && currentHasSource
+                && EqualsNormalized(
+                    previousPart.Source,
+                    currentPart.Source);
+        }
+
+        private static int GetStructuralSimilarity(
+            QueryPartInfo previousPart,
+            QueryPartInfo currentPart)
+        {
+            var score = 0;
+            if (previousPart.IdentityTypes == currentPart.IdentityTypes)
+            {
+                score += 4;
+            }
+            if (previousPart.Exclusionary == currentPart.Exclusionary)
+            {
+                score += 2;
+            }
+            if (EqualsNormalized(previousPart.Filter, currentPart.Filter))
+            {
+                score++;
+            }
+
+            return score;
+        }
+
+        private static bool EqualsNormalized(string? first, string? second) =>
+            string.Equals(
+                first?.Trim(),
+                second?.Trim(),
+                StringComparison.OrdinalIgnoreCase);
+
+        private sealed record QueryPartMatch(
+            QueryPartInfo Previous,
+            QueryPartInfo Current);
+
+        private sealed record QueryPartComparison(
+            IReadOnlyList<QueryPartMatch> Matched,
+            IReadOnlyList<QueryPartInfo> Added,
+            IReadOnlyList<QueryPartInfo> Removed);
 
         private static List<QueryPartInfo>? ParseQueryParts(string? query)
         {
@@ -561,18 +688,43 @@ Use only the provided data. If you cannot determine the reason with reasonable c
 
                     part.Type = GetStringProperty(element, "type") ?? "Unknown";
                     part.Source = GetStringProperty(element, "source");
-                    part.Filter = GetStringProperty(element, "filter");
+                    part.Filter = GetFilter(element);
 
                     var exclEl = GetProperty(element, "exclusionary");
                     if (exclEl.HasValue)
                         part.Exclusionary = exclEl.Value.ValueKind == JsonValueKind.True;
+
+                    var isSqlMembership =
+                        string.Equals(part.Type, "SqlMembership", StringComparison.OrdinalIgnoreCase);
+                    var isGroupMembership =
+                        string.Equals(part.Type, "GroupMembership", StringComparison.OrdinalIgnoreCase);
+                    if (isSqlMembership || isGroupMembership)
+                    {
+                        var omittedDefault = isGroupMembership
+                            ? IdentityTypeSet.GroupDefault
+                            : IdentityTypeSet.UsersOnly;
+                        var allowedTypes = isGroupMembership
+                            ? IdentityTypeSet.GroupDefault
+                            : IdentityTypeSet.All;
+                        part.IdentityTypes = IdentityTypeSelection.TryParse(
+                            element,
+                            omittedDefault,
+                            allowedTypes,
+                            out var selection,
+                            out _)
+                            ? selection
+                            : null;
+                    }
 
                     parts.Add(part);
                 }
 
                 return parts;
             }
-            catch (JsonException)
+            catch (Exception exception) when (
+                exception is JsonException ||
+                exception is ArgumentException ||
+                exception is InvalidOperationException)
             {
                 return null;
             }
@@ -586,11 +738,8 @@ Use only the provided data. If you cannot determine the reason with reasonable c
             public string? Filter { get; set; }
             public bool Exclusionary { get; set; }
 
-            // Key for matching parts across configs: type + source for group-based parts,
-            // type + index for SQL parts (since they don't have a unique source ID)
-            public string Key => !string.IsNullOrEmpty(Source)
-                ? $"{Type}|{Source}"
-                : $"{Type}|{Index}";
+            // Null for unsupported parts and for an identity selection that cannot be read.
+            public IdentityTypeSet? IdentityTypes { get; set; }
         }
 
         /// <summary>
@@ -598,6 +747,9 @@ Use only the provided data. If you cannot determine the reason with reasonable c
         /// </summary>
         private static JsonElement? GetProperty(JsonElement element, string camelCaseName)
         {
+            if (element.ValueKind != JsonValueKind.Object)
+                return null;
+
             if (element.TryGetProperty(camelCaseName, out var value))
                 return value;
 
@@ -610,7 +762,25 @@ Use only the provided data. If you cannot determine the reason with reasonable c
 
         private static string? GetStringProperty(JsonElement element, string camelCaseName)
         {
-            return GetProperty(element, camelCaseName)?.GetString();
+            var value = GetProperty(element, camelCaseName);
+            if (value == null || value.Value.ValueKind != JsonValueKind.String)
+                return null;
+
+            return value.Value.GetString();
+        }
+
+        // Saved SQL parts keep their filter inside an object "source"; older parts put it at the top level.
+        private static string? GetFilter(JsonElement part)
+        {
+            var source = GetProperty(part, "source");
+            if (source != null && source.Value.ValueKind == JsonValueKind.Object)
+            {
+                var nestedFilter = GetStringProperty(source.Value, "filter");
+                if (!string.IsNullOrWhiteSpace(nestedFilter))
+                    return nestedFilter;
+            }
+
+            return GetStringProperty(part, "filter");
         }
 
         private static string? ExtractQueryFromChangeDetails(string? changeDetails)
@@ -631,9 +801,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
 
         private static string? NormalizeQuery(string? query)
         {
-            if (string.IsNullOrWhiteSpace(query))
-                return null;
-            return query.Trim();
+            return ChangeHistoryQueryNormalizer.Normalize(query);
         }
 
         private static HashSet<string> ExtractFilterAttributeNames(string query)
@@ -648,7 +816,7 @@ Use only the provided data. If you cannot determine the reason with reasonable c
 
                 foreach (var part in parts)
                 {
-                    var filter = GetStringProperty(part, "filter");
+                    var filter = GetFilter(part);
                     if (!string.IsNullOrWhiteSpace(filter))
                     {
                         ExtractAttributeNamesFromSqlFilter(filter, attributeNames);
@@ -723,7 +891,7 @@ Status: {runHistory.Status}
 Before sync: {runHistory.BeforeSyncUserCount ?? 0} members | After sync: {runHistory.AfterSyncUserCount ?? 0} members
 Users added: {runHistory.UsersAdded ?? 0} | Users removed: {runHistory.UsersRemoved ?? 0}
 
-Job filter: {query ?? "None"}
+Job filter in effect when this sync started: {query ?? "None"}
 
 User {request.UserObjectId} was {changeVerb} in this run.
 
@@ -733,7 +901,7 @@ User's current HR attributes (for filter-referenced fields):
 Configuration history:
 {configDiff}
 
-Recent configuration changes (near this run):
+Configuration changes in the day before this sync started:
 {configChanges}";
         }
 

@@ -15,7 +15,7 @@ import {
   IComboBox,
   Stack,
 } from '@fluentui/react';
-import { useNavigate, useLocation, useParams } from 'react-router-dom';
+import { Navigate, useNavigate, useLocation, useParams } from 'react-router-dom';
 import { Page } from '../../components/Page';
 import { PageHeader } from '../../components/PageHeader';
 import { IManageMembershipProps, IManageMembershipStyleProps, IManageMembershipStyles } from './ManageMembership.types';
@@ -51,8 +51,6 @@ import {
   manageMembershipRequestor,
   manageMembershipAdvancedViewQuery,
   manageMembershipCreatedGroupId,
-  setCreatedGroupName,
-  manageMembershipCreatedGroupName,
   manageMembershipBusinessJustification,
   setBusinessJustification,
   manageMembershipLastModifiedOnBehalfOfDisplayName,
@@ -60,7 +58,10 @@ import {
   setGroupSettings,
   manageMembershipGroupSettings,
   getSourcePartsFromState,
-  manageMembershipGroupMembers
+  manageMembershipGroupMembers,
+  manageMembershipCreateGroupLoading,
+  manageMembershipCreatedGroupDestinationLoading,
+  manageMembershipCreatedGroupDestinationLoadError,
 } from '../../store/manageMembership.slice';
 import { getGroupEndpoints, getGroupOnboardingStatus, getChannelOnboardingStatus, getGroupMembers } from '../../store/manageMembership.api';
 import { clearGroupMembers } from '../../store/manageMembership.slice';
@@ -89,6 +90,8 @@ import { selectIsBusinessJustificationRequired } from '../../store/settings.slic
 import { DestinationType } from '../../models/DestinationType';
 import { ChannelOnboardingStatusRequest } from '../../models/ChannelOnboardingStatusRequest';
 import { GroupSettings } from '../../models/GroupSettings';
+import { NewGroupType } from '../../models/NewGroupType';
+import { selectShowCopilotOnboardingChoices } from '../../store/copilot.slice';
 
 const getClassNames = classNamesFunction<
   IManageMembershipStyleProps,
@@ -199,7 +202,9 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
   const thresholdPercentageForAdditions = useSelector(manageMembershipThresholdPercentageForAdditions);
   const thresholdPercentageForRemovals = useSelector(manageMembershipThresholdPercentageForRemovals);
   const createdGroupId = useSelector(manageMembershipCreatedGroupId);
-  const createdGroupName = useSelector(manageMembershipCreatedGroupName);
+  const isCreateGroupLoading = useSelector(manageMembershipCreateGroupLoading);
+  const createdDestinationLoading = useSelector(manageMembershipCreatedGroupDestinationLoading);
+  const createdDestinationLoadError = useSelector(manageMembershipCreatedGroupDestinationLoadError);
   const groupSettings = useSelector(manageMembershipGroupSettings);
   const currentUser = useSelector(selectAccountUsername) ?? '';
   const inputRequestor = useSelector(manageMembershipRequestor);
@@ -233,6 +238,7 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
   const businessJustification: string = useSelector(manageMembershipBusinessJustification) ?? '';
   const isBusinessJustificationProvided = businessJustification !== '';
   const sourceParts = useSelector(getSourcePartsFromState);
+  const showCopilotOnboardingChoices = useSelector(selectShowCopilotOnboardingChoices) && !isAdvancedViewActive;
   const aiGeneratedTitles = useSelector(selectTitles);
 
   const finalQuery: SyncJobQuery = useMemo(() => {
@@ -321,29 +327,22 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
     }
   };
 
-  const handleGroupCreated = async (groupName: string, groupAlias: string) => {
-    await dispatch(setCreatedGroupName(groupName));
-    await dispatch(createGroup({ groupName, groupAlias }));
+  const handleGroupCreated = async (groupName: string, groupAlias: string, groupType: NewGroupType, description: string) => {
+    await dispatch(createGroup({ groupName, groupAlias, groupType, description }));
   };
 
   useEffect(() => {
-    if(createdGroupId && createdGroupName){
-      const selectedDestination: Destination = {
-        id: createdGroupId,
-        name: createdGroupName,
-        type: DestinationType.GroupMembership, // Make type configurable once we support Teams Channel creation
-        groupSettings: groupSettings
-      };
-      dispatch(setSelectedDestination(selectedDestination));
+    if (createdGroupId) {
       dispatch(getGroupEndpoints(createdGroupId));
     }
-  }, [createdGroupId, createdGroupName, groupSettings, dispatch]);
+  }, [createdGroupId, dispatch]);
 
   const handleEditBusinessJustification = (justification: string) => {
     dispatch(setBusinessJustification(justification));
   };
 
   const handleBackToDashboardButtonClick = () => {
+    if (isCreateGroupLoading) return;
     if (hasChanges){
       setShowLeaveManageMembershipDialog(true);
     }
@@ -354,14 +353,17 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
   };
 
   const onEditButtonClick = (stepToEdit: number) => {
+    if (isCreateGroupLoading) return;
     dispatch(setCurrentStep(stepToEdit));
   };
 
   const onNextStepClick = () => {
+    if (isCreateGroupLoading) return;
     dispatch(setCurrentStep(currentStep + 1));
   };
 
   const onBackStepClick = () => {
+    if (isCreateGroupLoading) return;
     dispatch(setCurrentStep(currentStep - 1));
   };
 
@@ -370,6 +372,7 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
   };
 
   const onConfirmExit = () => {
+    if (isCreateGroupLoading) return;
     navigate('/');
     setShowLeaveManageMembershipDialog(false);
     dispatch(resetManageMembership());
@@ -394,11 +397,6 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
           op: "replace",
           path: "/Query",
           value: JSON.stringify(finalQuery)
-        },
-        {
-          op: "replace",
-          path: "/Status",
-          value: SyncStatus.PendingReview
         },
         {
           op: "replace",
@@ -564,6 +562,10 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
     .join('')
     .toUpperCase();
 
+  if (jobId && reactiveJobDetails?.syncJobId?.toLowerCase() === jobId.toLowerCase() && reactiveJobDetails.status === SyncStatus.DeveloperPaused && !isTenantJobWriter) {
+    return <Navigate to={`/JobDetails/${jobId}`} replace />;
+  }
+
   return (
     <Page>
       <PageHeader onBackToDashboardButtonClick={isEditingExistingJob ? undefined : handleBackToDashboardButtonClick} />
@@ -596,7 +598,7 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
           />}
           {currentStep === OnboardingSteps.MembershipConfiguration && <OnboardingStep
             stepTitle={strings.ManageMembership.labels.step2title}
-            stepDescription={strings.ManageMembership.labels.step2description}
+            stepDescription={showCopilotOnboardingChoices ? '' : strings.ManageMembership.labels.step2description}
             headerAction={
               <Stack
                 horizontal
@@ -660,7 +662,7 @@ export const ManageMembershipBase: React.FunctionComponent<IManageMembershipProp
                     text={strings.nextStep as string}
                     iconProps={{ iconName: 'ChevronRight' }}
                     onClick={onNextStepClick}
-                    disabled={isNextDisabled}
+                    disabled={isNextDisabled || isCreateGroupLoading || createdDestinationLoading || createdDestinationLoadError}
                     styles={getNavButtonStyles(theme, true)}
                   />}
             </div>

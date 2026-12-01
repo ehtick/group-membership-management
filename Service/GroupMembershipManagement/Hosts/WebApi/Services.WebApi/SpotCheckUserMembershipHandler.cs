@@ -11,7 +11,9 @@ using System.Linq;
 using System.Net;
 using System.Text.Json;
 using System.Threading.Tasks;
+using SqlMembershipObtainer.Entities;
 using WebApi.Models.DTOs;
+using Models.AdfRunHistory;
 
 namespace Services
 {
@@ -24,20 +26,20 @@ namespace Services
         private readonly IDatabaseSyncJobsRepository _databaseSyncJobsRepository;
         private readonly IGraphGroupRepository _graphGroupRepository;
         private readonly ISqlMembershipRepository _sqlMembershipRepository;
-        private readonly IDataFactoryRepository _dataFactoryRepository;
+        private readonly IAdfRunHistoryRepository _adfRunHistoryRepository;
 
         public SpotCheckUserMembershipHandler(
             ILogger<SpotCheckUserMembershipHandler> logger,
             IDatabaseSyncJobsRepository databaseSyncJobsRepository,
             IGraphGroupRepository graphGroupRepository,
             ISqlMembershipRepository sqlMembershipRepository,
-            IDataFactoryRepository dataFactoryRepository) : base(logger)
+            IAdfRunHistoryRepository adfRunHistoryRepository) : base(logger)
         {
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _databaseSyncJobsRepository = databaseSyncJobsRepository ?? throw new ArgumentNullException(nameof(databaseSyncJobsRepository));
             _graphGroupRepository = graphGroupRepository ?? throw new ArgumentNullException(nameof(graphGroupRepository));
             _sqlMembershipRepository = sqlMembershipRepository ?? throw new ArgumentNullException(nameof(sqlMembershipRepository));
-            _dataFactoryRepository = dataFactoryRepository ?? throw new ArgumentNullException(nameof(dataFactoryRepository));
+            _adfRunHistoryRepository = adfRunHistoryRepository ?? throw new ArgumentNullException(nameof(adfRunHistoryRepository));
         }
 
         protected override async Task<SpotCheckUserMembershipResponse> ExecuteCoreAsync(SpotCheckUserMembershipRequest request)
@@ -59,7 +61,8 @@ namespace Services
 
             var result = new SpotCheckResult();
 
-            var accountEnabled = await _graphGroupRepository.GetUserAccountEnabledAsync(request.UserId);
+            var (accountEnabled, oDataType) =
+                await _graphGroupRepository.GetUserAccountEnabledAsync(request.UserId);
             if (accountEnabled == null)
             {
                 // GetUserAccountEnabledAsync returns null both when the user genuinely does not exist
@@ -127,7 +130,7 @@ namespace Services
                 if (string.Equals(type, GroupMembershipType, StringComparison.OrdinalIgnoreCase))
                 {
                     partResult.Supported = true;
-                    partResult.Included = await EvaluateGroupMembershipAsync(part, request.UserId);
+                    partResult.Included = await EvaluateGroupMembershipAsync(part, request.UserId, oDataType);
                 }
                 else if (string.Equals(type, SqlMembershipType, StringComparison.OrdinalIgnoreCase))
                 {
@@ -153,7 +156,10 @@ namespace Services
             return response;
         }
 
-        private async Task<bool?> EvaluateGroupMembershipAsync(JsonElement part, string userId)
+        private async Task<bool?> EvaluateGroupMembershipAsync(
+            JsonElement part,
+            string userId,
+            string? oDataType)
         {
             if (!part.TryGetProperty("source", out var source) || source.ValueKind != JsonValueKind.String)
             {
@@ -163,6 +169,42 @@ namespace Services
             if (!Guid.TryParse(source.GetString(), out var groupId))
             {
                 return null;
+            }
+
+            if (!IdentityTypeSelection.TryParse(
+                part,
+                IdentityTypeSet.GroupDefault,
+                IdentityTypeSet.GroupDefault,
+                out var selection,
+                out _))
+            {
+                return null;
+            }
+
+            IdentityType memberIdentityType;
+            if (oDataType == null ||
+                string.Equals(
+                    oDataType,
+                    "#microsoft.graph.user",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                memberIdentityType = IdentityType.Users;
+            }
+            else if (string.Equals(
+                oDataType,
+                "#microsoft.graph.agentUser",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                memberIdentityType = IdentityType.Agents;
+            }
+            else
+            {
+                return null;
+            }
+
+            if (!selection.Includes(memberIdentityType))
+            {
+                return false;
             }
 
             try
@@ -189,6 +231,21 @@ namespace Services
                 return null;
             }
 
+            if (!IdentityTypeSelection.TryParse(
+                part,
+                IdentityTypeSet.UsersOnly,
+                out var selection,
+                out _))
+            {
+                return null;
+            }
+
+            if (!Guid.TryParse(userId, out var objectId) ||
+                objectId == Guid.Empty)
+            {
+                return null;
+            }
+
             string filter = null;
             if (source.TryGetProperty("filter", out var filterProp) && filterProp.ValueKind == JsonValueKind.String)
             {
@@ -209,21 +266,43 @@ namespace Services
                 }
             }
 
+            // The producer builds no membership for a part with no manager and no filter.
+            if (managerId <= 0 && string.IsNullOrWhiteSpace(filter))
+            {
+                return false;
+            }
+
             try
             {
-                if (managerId > 0)
+                var evaluationRequest = new SqlMembershipEvaluationRequest(
+                    managerId > 0 ? managerId : null,
+                    depth,
+                    filter ?? string.Empty,
+                    selection,
+                    tableName);
+
+                if (selection.Includes(IdentityType.Users))
                 {
-                    // Org-structure part: build the manager's reporting tree (optionally filtered) and check membership.
-                    var children = await _sqlMembershipRepository.GetChildEntitiesAsync(filter, managerId, tableName, depth);
-                    return children.Any(c => string.Equals(c.AzureObjectId, userId, StringComparison.OrdinalIgnoreCase));
+                    var userSelected =
+                        await _sqlMembershipRepository.IsIdentitySelectedAsync(
+                            evaluationRequest,
+                            objectId,
+                            IdentityType.Users);
+
+                    if (userSelected)
+                    {
+                        return true;
+                    }
                 }
 
-                if (!string.IsNullOrWhiteSpace(filter))
+                if (selection.Includes(IdentityType.Agents))
                 {
-                    return await _sqlMembershipRepository.IsUserInFilterAsync(filter, tableName, userId);
+                    return await _sqlMembershipRepository.IsIdentitySelectedAsync(
+                        evaluationRequest,
+                        objectId,
+                        IdentityType.Agents);
                 }
 
-                // No manager and no filter - the part resolves to an empty set.
                 return false;
             }
             catch (Exception ex)
@@ -237,13 +316,7 @@ namespace Services
         {
             try
             {
-                var adfRunId = await _dataFactoryRepository.GetMostRecentSucceededRunIdAsync();
-                if (string.IsNullOrWhiteSpace(adfRunId))
-                {
-                    return null;
-                }
-
-                var tableName = adfRunId.Replace("-", "");
+                var tableName = (await _adfRunHistoryRepository.GetLatestAdfRunAsync() ?? throw new InvalidOperationException(AdfRunHistory.NoEligibleRunMessage)).GetTableName();
                 return await _sqlMembershipRepository.CheckIfTableExistsAsync(tableName) ? tableName : null;
             }
             catch (Exception ex)

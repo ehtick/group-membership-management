@@ -12,4 +12,3 @@
 # Prefer fixing over suppressing. Only add an [[IgnoredVulns]] entry when there is
 # genuinely no installable fix, and always include an `ignoreUntil` date and an
 # ACTION describing what unblocks the real fix.
-

@@ -64,6 +64,11 @@ namespace Repositories.Mail
         // [0]=GroupId, [1]=TargetGroupName, [2]=SourceObjectId, [3]=StatusDescription, [4]=PausedAtUtc (ISO 8601)
         private const int NoSourceGroupPausedAtIndex = 4;
 
+        // SyncDisabled NoManager AdditionalContentParams indices
+        // (set by SqlMembershipObtainer ManagerOrgReaderFunction for ManagerNotExistNotification):
+        // [0]=GroupId, [1]=GroupId, [2]=ManagerPersonnelNumber, [3]=StatusDescription, [4]=PausedAtUtc (ISO 8601)
+        private const int NoManagerPausedAtIndex = 4;
+
         // SyncDisabled Threshold AdditionalContentParams indices (set by
         // NotifierService.SendThresholdEmailAsync when CardState == DisabledCard, and
         // NotifierService.SendNormalThresholdEmailAsync when sendDisableJobNotification=true;
@@ -88,12 +93,13 @@ namespace Repositories.Mail
         // "What to do" action-checklist with a PausedAt + NumberOfDaysBeforePurging deadline.
         // Add a reason here to opt into the shared rendering; per-reason knob is GetPausedAtIndex.
         private static readonly HashSet<string> _compactDetailReasons =
-            new HashSet<string>(StringComparer.Ordinal) { "NoDestinationGroup", "NoSourceGroup", "NoOwner", "NoData", "GuestUsers", "NestedGroupsFound", "Threshold" };
+            new HashSet<string>(StringComparer.Ordinal) { "NoDestinationGroup", "NoSourceGroup", "NoManager", "NoOwner", "NoData", "GuestUsers", "NestedGroupsFound", "Threshold" };
 
         private static int GetPausedAtIndex(string disableReason) => disableReason switch
         {
             "NoDestinationGroup" => NoDestinationGroupPausedAtIndex,
             "NoSourceGroup" => NoSourceGroupPausedAtIndex,
+            "NoManager" => NoManagerPausedAtIndex,
             "NoOwner" => NoOwnerPausedAtIndex,
             "NoData" => NoDataPausedAtIndex,
             "GuestUsers" => GuestUsersPausedAtIndex,
@@ -355,7 +361,7 @@ namespace Repositories.Mail
 
             var bodyHtml = new StringBuilder();
             bodyHtml.Append("<p style=\"margin:0;\">")
-                    .Append(System.Net.WebUtility.HtmlEncode(rejectionReason))
+                    .Append(RenderPreservingWhitespace(rejectionReason))
                     .Append("</p>");
 
             var title = _localizationRepository.TranslateSetting("SubmissionRejectedFallback.ReviewerFeedbackLabel");
@@ -530,8 +536,10 @@ namespace Repositories.Mail
             {
                 case "DestinationGroupNotFound":
                     bodyKey = "SyncDisabledFallback.ActionChecklist.NoDestinationGroup.Body"; break;
-                case "SecurityGroupNotFound":
+                case "SourceGroupNotFound":
                     bodyKey = "SyncDisabledFallback.ActionChecklist.NoSourceGroup.Body"; break;
+                case "ManagerNotFound":
+                    bodyKey = "SyncDisabledFallback.ActionChecklist.NoManager.Body"; break;
                 case "NotOwnerOfDestinationGroup":
                     bodyKey = "SyncDisabledFallback.ActionChecklist.NoOwner.Body";
                     args = new[] { gmmOwnerAppName ?? "GMM", groupId ?? string.Empty };
@@ -825,7 +833,8 @@ namespace Repositories.Mail
             string syncDisabledReason = statusKey switch
             {
                 "DestinationGroupNotFound"            => "NoDestinationGroup",
-                "SecurityGroupNotFound"               => "NoSourceGroup",
+                "SourceGroupNotFound"                 => "NoSourceGroup",
+                "ManagerNotFound"                     => "NoManager",
                 "NotOwnerOfDestinationGroup"          => "NoOwner",
                 "MembershipDataNotFound"              => "NoData",
                 "GuestUsersCannotBeAddedToUnifiedGroup" => "GuestUsers",
@@ -1257,6 +1266,7 @@ namespace Repositories.Mail
             {
                 "SyncDisabledNoGroupEmailBody" => "NoDestinationGroup",
                 "SyncDisabledNoSourceGroupEmailBody" => "NoSourceGroup",
+                "SyncDisabledNoManagerEmailBody" => "NoManager",
                 "SyncDisabledNoOwnerEmailBody" => "NoOwner",
                 "GuestUserFailureEmailBody" => "GuestUsers",
                 "NestedGroupsFoundEmailBody" => "NestedGroupsFound",
@@ -1302,6 +1312,39 @@ namespace Repositories.Mail
                 (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
                 return url;
             return string.Empty;
+        }
+
+        /// <summary>
+        /// HTML-encodes reviewer-authored text while preserving the line breaks, blank lines and
+        /// leading indentation the reviewer typed. Newlines become &lt;br&gt; and leading spaces/tabs
+        /// become non-breaking spaces, because HTML otherwise collapses both into a single space.
+        /// No markdown is interpreted: the text is untrusted reviewer input.
+        /// </summary>
+        private static string RenderPreservingWhitespace(string content)
+        {
+            if (string.IsNullOrEmpty(content))
+                return string.Empty;
+
+            var lines = content.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            var html = new StringBuilder();
+
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (i > 0)
+                    html.Append("<br>");
+
+                var line = lines[i];
+                var indent = 0;
+                while (indent < line.Length && (line[indent] == ' ' || line[indent] == '\t'))
+                {
+                    html.Append(line[indent] == '\t' ? "&nbsp;&nbsp;&nbsp;&nbsp;" : "&nbsp;");
+                    indent++;
+                }
+
+                html.Append(System.Net.WebUtility.HtmlEncode(line.Substring(indent)));
+            }
+
+            return html.ToString();
         }
 
         private static string ConvertContentToHtml(string content)

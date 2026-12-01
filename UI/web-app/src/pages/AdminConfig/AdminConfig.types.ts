@@ -7,6 +7,7 @@ import type { SettingKey, SqlMembershipAttribute, SqlMembershipSource } from '..
 import type { AlertBannerConfig } from '../../models/AlertBannerConfig';
 import type { IStrings } from '../../services/localization';
 import { MouseEventHandler } from 'react';
+import type { useConfiguredAttributeApproval } from './ConfiguredAttributeApprovalSettings';
 
 export type AdminConfigStyles = {
   root: IStyle;
@@ -26,6 +27,10 @@ export type AdminConfigStyles = {
   valuesDropdownTitle: IStyle;
   valuesDropdownSpinner: IStyle;
   descriptionTextField: IStyle;
+  sensitiveHintIcon: IStyle;
+  sensitiveSummarySeparator: IStyle;
+  sensitiveSummary: IStyle;
+  screeningRow: IStyle;
   aiSettingsLeaveEmptyNote: IStyle;
   aiSettingsLeaveEmptyNoteIcon: IStyle;
   aiSettingsDefaultInstructionsContainer: IStyle;
@@ -52,11 +57,31 @@ export type AdminConfigStyles = {
   operationsGrid: IStyle;
   serviceNotificationCard: IStyle;
   serviceNotificationTitle: IStyle;
-  serviceNotificationDescription: IStyle;
   serviceNotificationToggle: IStyle;
   serviceNotificationFieldRow: IStyle;
   serviceNotificationTextFieldGroup: IStyle;
   serviceNotificationErrorMessage: IStyle;
+  serviceNotificationInfoIcon: IStyle;
+  dashboardRoot: IStyle;
+  dashboardHeader: IStyle;
+  dashboardHeading: IStyle;
+  dashboardToolbar: IStyle;
+  dashboardRefresh: IStyle;
+  dashboardSection: IStyle;
+  dashboardSectionRow: IStyle;
+  dashboardCardHeader: IStyle;
+  dashboardCardTitle: IStyle;
+  dashboardInfoIcon: IStyle;
+  dashboardSnapshot: IStyle;
+  dashboardTable: IStyle;
+  dashboardBreakdown: IStyle;
+  dashboardHint: IStyle;
+  dashboardEmpty: IStyle;
+  dashboardCounts: IStyle;
+  dashboardCount: IStyle;
+  dashboardHeadlineCount: IStyle;
+  dashboardCountLabel: IStyle;
+  dashboardCountValue: IStyle;
 };
 
 export type AdminConfigStyleProps = {
@@ -97,6 +122,7 @@ export type AdminConfigViewProps = AdminConfigProps & {
   canViewAutoApproverSettings: boolean;
   canViewAISettings: boolean;
   canViewCustomSourceSettings: boolean;
+  canViewDashboard: boolean;
   isReadOnly: boolean;
   defaultAIPrompt: string;
 };
@@ -111,6 +137,11 @@ export type UserResourcesSettingsProps = {
 };
 
 export type OperationsProps = {
+  classNames: IProcessedStyleSet<AdminConfigStyles>;
+  strings: IStrings['AdminConfig'];
+};
+
+export type DashboardProps = {
   classNames: IProcessedStyleSet<AdminConfigStyles>;
   strings: IStrings['AdminConfig'];
 };
@@ -144,6 +175,10 @@ export type AutoApproverSettingsProps = {
   settings: { readonly [key in SettingKey]: string };
   setSettings: React.Dispatch<React.SetStateAction<{ readonly [key in SettingKey]: string }>>;
   canEdit: boolean;
+  sqlMembershipSourceAttributes: SqlMembershipAttribute[] | undefined;
+  canViewCustomSourceSettings: boolean;
+  onNavigateToCustomSource: () => void;
+  configured: ReturnType<typeof useConfiguredAttributeApproval>;
 };
 
 export type SettingsSectionProps = {

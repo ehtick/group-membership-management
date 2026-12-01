@@ -9,7 +9,6 @@
     "pipeline": "",
     "dataFactoryName": "gmm-data-<env>-adf",
     "dataResourceGroup": "gmm-data-<env>",
-    "sqlMembershipStorageAccountName": "<sqlMembershipStorageAccountName",
     "sqlMembershipStorageAccountConnectionString": "<sqlMembershipStorageAccountConnectionString>",
     "subscriptionId": "<subscriptionId>",
     "tenantId": "<tenantId>",
@@ -31,6 +30,7 @@
     "appConfigurationEndpoint": "https://gmm-appconfig-<env>.azconfig.io",
     "APPLICATIONINSIGHTS_CONNECTION_STRING": "",
     "dryRunEnabled": false,
-    "serviceBusMembershipAggregatorQueue": ""
+    "serviceBusMembershipAggregatorQueue": "",
+    "serviceBusNotificationsQueue": ""
   }
 }

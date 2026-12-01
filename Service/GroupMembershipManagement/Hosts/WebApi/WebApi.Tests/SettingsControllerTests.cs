@@ -455,7 +455,67 @@ namespace Services.Tests
         }
 
         [TestMethod]
-        public async Task PatchPerPartAutoApprovalSettingWhenUserHasAutoApproverRoleReturnsNoContentTestAsync()
+        public async Task PatchRetiredPerPartSettingReturnsForbidEvenForAutoApproverAdministratorTestAsync()
+        {
+            // The former per-part setting is owned by no role and stays unwritable.
+            _settingsController = new SettingsController(_getSettingHandler, _getAllSettingsHandler, _patchSettingHandler, _getSupportEmailHandler)
+            {
+                ControllerContext = CreateControllerContext(new List<Claim>
+                {
+                    new Claim(ClaimTypes.Name, "user@domain.com"),
+                    new Claim(ClaimTypes.Role, Roles.AUTO_APPROVER_ADMINISTRATOR)
+                })
+            };
+
+            var response = await _settingsController.PatchSettingAsync(SettingKey.IsPerPartAutoApprovalEnabled, "true");
+
+            Assert.IsInstanceOfType(response, typeof(ForbidResult));
+            _settingsRepository.Verify(x => x.PatchSettingAsync(It.IsAny<SettingKey>(), It.IsAny<string>()), Times.Never());
+        }
+
+        [DataTestMethod]
+        [DataRow(SettingKey.IsAutoApprovalForConfiguredAttributeEnabled)]
+        [DataRow(SettingKey.ConfiguredAttributeAutoApprovalConfiguration)]
+        public async Task CompositeConfigurationCannotBePatchedAsIndividualSettings(SettingKey key)
+        {
+            _settingsController.ControllerContext = CreateControllerContext(new List<Claim>
+            {
+                new Claim(ClaimTypes.Role, Roles.AUTO_APPROVER_ADMINISTRATOR)
+            });
+            Assert.IsInstanceOfType(await _settingsController.PatchSettingAsync(key, "true"), typeof(ForbidResult));
+            _settingsRepository.Verify(repository => repository.PatchSettingAsync(
+                It.IsAny<SettingKey>(), It.IsAny<string>()), Times.Never());
+        }
+
+        [DataTestMethod]
+        [DataRow(SettingKey.IsAutoApprovalForConfiguredAttributeEnabled)]
+        [DataRow(SettingKey.ConfiguredAttributeAutoApprovalConfiguration)]
+        public async Task ConfiguredAllowlistIsNotReadableWithoutAutoApproverRole(SettingKey key)
+        {
+            Assert.IsInstanceOfType(await _settingsController.GetSettingByKeyAsync(key), typeof(ForbidResult));
+            _settings.Add(new Setting { SettingKey = key, SettingValue = "restricted configuration" });
+
+            var result = (OkObjectResult)await _settingsController.GetAllSettingsAsync();
+            Assert.IsFalse(((List<SettingDTO>)result.Value!).Any(setting => setting.SettingKey == key));
+        }
+
+        [DataTestMethod]
+        [DataRow(SettingKey.IsAutoApprovalForConfiguredAttributeEnabled)]
+        [DataRow(SettingKey.ConfiguredAttributeAutoApprovalConfiguration)]
+        public async Task ConfiguredAllowlistIsListedForAutoApproverReader(SettingKey key)
+        {
+            _settingsController.ControllerContext = CreateControllerContext(new List<Claim>
+            {
+                new Claim(ClaimTypes.Role, Roles.AUTO_APPROVER_READER)
+            });
+            _settings.Add(new Setting { SettingKey = key, SettingValue = "configuration" });
+
+            var result = (OkObjectResult)await _settingsController.GetAllSettingsAsync();
+            Assert.IsTrue(((List<SettingDTO>)result.Value!).Any(setting => setting.SettingKey == key));
+        }
+
+        [TestMethod]
+        public async Task PatchLeaderAssistantAutoApprovalSettingWhenUserHasAutoApproverRoleReturnsNoContentTestAsync()
         {
             _settingsController = new SettingsController(_getSettingHandler, _getAllSettingsHandler, _patchSettingHandler, _getSupportEmailHandler)
             {
@@ -466,23 +526,79 @@ namespace Services.Tests
                 })
             };
 
-            _settingsRepository.Setup(x => x.PatchSettingAsync(SettingKey.IsPerPartAutoApprovalEnabled, "true"))
+            _settingsRepository.Setup(x => x.PatchSettingAsync(SettingKey.IsAutoApprovalForLeaderAssistantEnabled, "true"))
                                .Verifiable();
 
-            var response = await _settingsController.PatchSettingAsync(SettingKey.IsPerPartAutoApprovalEnabled, "true");
+            var response = await _settingsController.PatchSettingAsync(SettingKey.IsAutoApprovalForLeaderAssistantEnabled, "true");
 
             Assert.IsInstanceOfType(response, typeof(NoContentResult));
-            _settingsRepository.Verify(x => x.PatchSettingAsync(SettingKey.IsPerPartAutoApprovalEnabled, "true"), Times.Once());
+            _settingsRepository.Verify(x => x.PatchSettingAsync(SettingKey.IsAutoApprovalForLeaderAssistantEnabled, "true"), Times.Once());
         }
 
         [TestMethod]
-        public async Task PatchPerPartAutoApprovalSettingWhenUserLacksAutoApproverRoleReturnsForbidTestAsync()
+        public async Task PatchLeaderAssistantAutoApprovalSettingWhenUserLacksAutoApproverRoleReturnsForbidTestAsync()
         {
             // Default controller holds only the General Settings role.
-            var response = await _settingsController.PatchSettingAsync(SettingKey.IsPerPartAutoApprovalEnabled, "true");
+            var response = await _settingsController.PatchSettingAsync(SettingKey.IsAutoApprovalForLeaderAssistantEnabled, "true");
 
             Assert.IsInstanceOfType(response, typeof(ForbidResult));
             _settingsRepository.Verify(x => x.PatchSettingAsync(It.IsAny<SettingKey>(), It.IsAny<string>()), Times.Never());
+        }
+
+        [TestMethod]
+        public async Task PatchSensitiveScreeningSettingWhenUserHasAutoApproverRoleReturnsNoContentTestAsync()
+        {
+            _settingsController = new SettingsController(_getSettingHandler, _getAllSettingsHandler, _patchSettingHandler, _getSupportEmailHandler)
+            {
+                ControllerContext = CreateControllerContext(new List<Claim>
+                {
+                    new Claim(ClaimTypes.Name, "user@domain.com"),
+                    new Claim(ClaimTypes.Role, Roles.AUTO_APPROVER_ADMINISTRATOR)
+                })
+            };
+
+            _settingsRepository.Setup(x => x.PatchSettingAsync(SettingKey.IsSensitiveAttributeScreeningEnabled, "true"))
+                               .Verifiable();
+
+            var response = await _settingsController.PatchSettingAsync(SettingKey.IsSensitiveAttributeScreeningEnabled, "true");
+
+            Assert.IsInstanceOfType(response, typeof(NoContentResult));
+            _settingsRepository.Verify(x => x.PatchSettingAsync(SettingKey.IsSensitiveAttributeScreeningEnabled, "true"), Times.Once());
+        }
+
+        [TestMethod]
+        public async Task PatchSensitiveScreeningSettingWhenUserLacksAutoApproverRoleReturnsForbidTestAsync()
+        {
+            // Default controller holds only the General Settings role.
+            var response = await _settingsController.PatchSettingAsync(SettingKey.IsSensitiveAttributeScreeningEnabled, "true");
+
+            Assert.IsInstanceOfType(response, typeof(ForbidResult));
+            _settingsRepository.Verify(x => x.PatchSettingAsync(It.IsAny<SettingKey>(), It.IsAny<string>()), Times.Never());
+        }
+
+        [DataTestMethod]
+        [DataRow(SettingKey.IsSensitiveScreeningEnabledForOrgLeader)]
+        [DataRow(SettingKey.IsSensitiveScreeningEnabledForLeaderAssistant)]
+        [DataRow(SettingKey.IsSensitiveScreeningEnabledForConfiguredAttribute)]
+        public async Task PatchPerPathScreeningSettingRequiresAutoApproverRoleTestAsync(SettingKey key)
+        {
+            var forbidden = await _settingsController.PatchSettingAsync(key, "true");
+            Assert.IsInstanceOfType(forbidden, typeof(ForbidResult));
+
+            _settingsController = new SettingsController(_getSettingHandler, _getAllSettingsHandler, _patchSettingHandler, _getSupportEmailHandler)
+            {
+                ControllerContext = CreateControllerContext(new List<Claim>
+                {
+                    new Claim(ClaimTypes.Name, "user@domain.com"),
+                    new Claim(ClaimTypes.Role, Roles.AUTO_APPROVER_ADMINISTRATOR)
+                })
+            };
+            _settingsRepository.Setup(x => x.PatchSettingAsync(key, "true")).Verifiable();
+
+            var allowed = await _settingsController.PatchSettingAsync(key, "true");
+
+            Assert.IsInstanceOfType(allowed, typeof(NoContentResult));
+            _settingsRepository.Verify(x => x.PatchSettingAsync(key, "true"), Times.Once());
         }
 
         [TestMethod]

@@ -14,31 +14,20 @@ param location string
 @description('Object ID of the Entra security group whose members become Kubernetes cluster-admins.')
 param aksAdministratorsGroupId string
 
-@description('Node pool VM size.')
-param nodeVmSize string = 'Standard_D4s_v5'
+@description('Whether to use the production AKS control-plane tier.')
+param isProduction bool = false
 
-@description('System node pool count.')
-@minValue(1)
-@maxValue(100)
-param nodeCount int = 2
-
-@description('AKS control-plane tier.')
-@allowed([
-  'Free'
-  'Standard'
-])
-param aksSkuTier string = 'Free'
+@description('Overlay pod IPv4 /19; missing or empty uses project default 10.244.0.0/19. Override with a valid non-overlapping /19 and audit enterprise routes before deployment.')
+param aksPodCidr string = '10.244.0.0/19'
 
 @description('Kubernetes namespace the workloads run in.')
 param namespaceName string = 'gmm'
 
-@description('Services to create a federated credential for.')
-param services array = [
-  {
-    name: 'JobTrigger'
-    serviceAccount: 'jobtrigger-sa'
-  }
-]
+@description('GMM service names that run on AKS, from the aksServices parameter - the same list aksPrereqs.bicep created workload identities for.')
+param aksServices array
+
+@description('Names from aksServices whose charts declare KEDA autoscaling. Each service identity receives a keda-operator federation.')
+param autoscaledServices array
 
 
 
@@ -52,6 +41,16 @@ var _kubeletIdentityName = '${_aksClusterName}-kubelet-identity'
 var _aksVnetName = '${_aksClusterName}-vnet'
 var _aksNodeSubnetName = 'aks-nodes'
 var _aksNodeSubnetId = resourceId('Microsoft.Network/virtualNetworks/subnets', _aksVnetName, _aksNodeSubnetName)
+
+var _containerInsightsDcrName = '${_aksClusterName}-dcr'
+
+var _containerInsightsStreams = [
+  'Microsoft-ContainerLogV2'
+  'Microsoft-KubeEvents'
+  'Microsoft-KubePodInventory'
+  'Microsoft-KubeMonAgentEvents'
+  'Microsoft-Perf'
+]
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' existing = {
   name: _logAnalyticsName
@@ -75,7 +74,7 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
   location: location
   sku: {
     name: 'Base'
-    tier: aksSkuTier
+    tier: isProduction ? 'Standard' : 'Free'
   }
   identity: {
     type: 'UserAssigned'
@@ -107,9 +106,34 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
     agentPoolProfiles: [
       {
         name: 'systempool'
-        count: nodeCount
-        vmSize: nodeVmSize
+        count: 2
+        vmSize: 'Standard_D4s_v5'
         mode: 'System'
+        enableAutoScaling: false
+        maxPods: 50
+        nodeTaints: [
+          'CriticalAddonsOnly=true:NoSchedule'
+        ]
+        upgradeSettings: {
+          maxSurge: '1'
+        }
+        osType: 'Linux'
+        osSKU: 'AzureLinux3'
+        type: 'VirtualMachineScaleSets'
+        vnetSubnetID: _aksNodeSubnetId
+      }
+      {
+        name: 'apppool'
+        count: 2
+        vmSize: 'Standard_D4s_v5'
+        mode: 'User'
+        enableAutoScaling: true
+        minCount: 2
+        maxCount: 8
+        maxPods: 30
+        upgradeSettings: {
+          maxSurge: '1'
+        }
         osType: 'Linux'
         osSKU: 'AzureLinux3'
         type: 'VirtualMachineScaleSets'
@@ -118,7 +142,10 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
     ]
     networkProfile: {
       networkPlugin: 'azure'
-      networkPolicy: 'azure'
+      networkPluginMode: 'overlay'
+      networkDataplane: 'cilium'
+      networkPolicy: 'cilium'
+      podCidr: aksPodCidr == '' ? '10.244.0.0/19' : aksPodCidr
       outboundType: 'loadBalancer'
       loadBalancerSku: 'standard'
       loadBalancerProfile: {
@@ -137,6 +164,13 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
       }
       azureKeyvaultSecretsProvider: {
         enabled: true
+      }
+      omsagent: {
+        enabled: true
+        config: {
+          logAnalyticsWorkspaceResourceID: logAnalytics.id
+          useAADAuth: 'true'
+        }
       }
     }
     workloadAutoScalerProfile: {
@@ -162,20 +196,84 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-09-01' = {
   }
 }
 
-resource workloadIdentities 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' existing = [for svc in services: {
-  name: '${solutionAbbreviation}-identity-${environmentAbbreviation}-aks-${svc.name}'
+resource containerInsightsDcr 'Microsoft.Insights/dataCollectionRules@2023-03-11' = {
+  name: _containerInsightsDcrName
+  location: location
+  kind: 'Linux'
+  properties: {
+    dataSources: {
+      extensions: [
+        {
+          name: 'ContainerInsightsExtension'
+          extensionName: 'ContainerInsights'
+          streams: _containerInsightsStreams
+          extensionSettings: {
+            dataCollectionSettings: {
+              interval: '1m'
+              namespaceFilteringMode: 'Include'
+              namespaces: [
+                namespaceName
+              ]
+              enableContainerLogV2: true
+            }
+          }
+        }
+      ]
+    }
+    destinations: {
+      logAnalytics: [
+        {
+          name: 'ciworkspace'
+          workspaceResourceId: logAnalytics.id
+        }
+      ]
+    }
+    dataFlows: [
+      {
+        streams: _containerInsightsStreams
+        destinations: [
+          'ciworkspace'
+        ]
+      }
+    ]
+  }
+}
+
+resource containerInsightsDcra 'Microsoft.Insights/dataCollectionRuleAssociations@2023-03-11' = {
+  name: 'ContainerInsightsExtension'
+  scope: aks
+  properties: {
+    dataCollectionRuleId: containerInsightsDcr.id
+  }
+}
+
+resource workloadIdentities 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' existing = [for svc in aksServices: {
+  name: '${solutionAbbreviation}-identity-${environmentAbbreviation}-aks-${svc}'
 }]
 
-resource federatedCredentials 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2024-11-30' = [for (svc, i) in services: {
-  parent: workloadIdentities[i]
-  name: '${namespaceName}-${svc.serviceAccount}'
+resource kedaFederations 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2024-11-30' = [for svc in autoscaledServices: {
+  parent: workloadIdentities[indexOf(aksServices, svc)]
+  name: 'keda-operator'
   properties: {
     issuer: aks.properties.oidcIssuerProfile.issuerURL
-    subject: 'system:serviceaccount:${namespaceName}:${svc.serviceAccount}'
+    subject: 'system:serviceaccount:kube-system:keda-operator'
+    audiences: [
+      'api://AzureADTokenExchange'
+    ]
+  }
+  dependsOn: [
+    federatedCredentials
+  ]
+}]
+
+resource federatedCredentials 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2024-11-30' = [for (svc, i) in aksServices: {
+  parent: workloadIdentities[i]
+  name: '${namespaceName}-${toLower(svc)}-sa'
+  properties: {
+    issuer: aks.properties.oidcIssuerProfile.issuerURL
+    subject: 'system:serviceaccount:${namespaceName}:${toLower(svc)}-sa'
     audiences: [
       'api://AzureADTokenExchange'
     ]
   }
 }]
-
-

@@ -138,13 +138,13 @@ namespace Hosts.AgentReader.Services.Tests
                 fixture.Repository, new Mock<IAgentTableRepository>(MockBehavior.Strict).Object,
                 NullLogger<AgentReaderService>.Instance);
 
-            var page = await service.ReadPageAsync(_runId, null, CancellationToken.None);
+            var page = await service.ReadPageAsync(_runId, null, writeAgentsWithoutManager: true, CancellationToken.None);
 
             Assert.AreEqual(1, page.Agents.Count);
             Assert.AreEqual(Guid.Parse(AgentId), page.Agents[0].AgentObjectId);
-            Assert.AreEqual(1001, page.Agents[0].ManagerId);
+            Assert.AreEqual(1001, page.Agents[0].AgentManagerId);
             Assert.AreEqual(blueprintId, page.Agents[0].BlueprintId);
-            Assert.IsFalse(page.Agents[0].AccountEnabled);
+            Assert.IsFalse(page.Agents[0].AgentAccountEnabled);
             Assert.AreEqual(1L, page.Counters.TotalEnumerated);
             Assert.AreEqual(1L, page.Counters.FilterPassingAgents);
             Assert.AreEqual(0L, page.Counters.BlueprintIdTruncated);
@@ -169,11 +169,13 @@ namespace Hosts.AgentReader.Services.Tests
                 fixture.Repository, new Mock<IAgentTableRepository>(MockBehavior.Strict).Object,
                 NullLogger<AgentReaderService>.Instance);
 
-            var page = await service.ReadPageAsync(_runId, null, CancellationToken.None);
+            var page = await service.ReadPageAsync(_runId, null, writeAgentsWithoutManager: true, CancellationToken.None);
 
-            Assert.AreEqual(0, page.Agents.Count);
+            Assert.AreEqual(1, page.Agents.Count);
+            Assert.IsNull(page.Agents[0].AgentManagerId);
             Assert.AreEqual(1L, page.Counters.TotalEnumerated);
             Assert.AreEqual(0L, page.Counters.FilterPassingAgents);
+            Assert.AreEqual(1L, page.Counters.WrittenWithoutManager);
             Assert.AreEqual(1L, page.Counters.FilteredManagerEmployeeIdNonNumeric);
             Assert.AreEqual(1, fixture.Requests.Count);
         }
@@ -368,6 +370,57 @@ namespace Hosts.AgentReader.Services.Tests
             await Assert.ThrowsExceptionAsync<InvalidDataException>(
                 () => fixture.Repository.ReadPageAsync(_runId, nextLink, CancellationToken.None));
 
+            Assert.AreEqual(0, fixture.Requests.Count);
+        }
+
+        [TestMethod]
+        public async Task BlueprintNames_AreLookedUpInBatchesOf15ByValidatedGuids()
+        {
+            var ids = Enumerable.Range(1, 16).Select(index => new Guid(index, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)).ToArray();
+            var first = ids[0];
+            using var fixture = new Fixture(
+                Response($$"""{"value":[{"appId":"{{first}}","displayName":" Project Lobster "},{"appId":"not-a-guid","displayName":"x"},{"appId":"{{ids[1]}}","displayName":""}]}"""),
+                Response("""{"value":[]}"""));
+
+            var names = await fixture.Repository.GetBlueprintNamesAsync(_runId, ids, CancellationToken.None);
+
+            Assert.AreEqual(2, fixture.Requests.Count);
+            Assert.AreEqual(1, names.Count);
+            Assert.AreEqual(" Project Lobster ", names[first]);
+            var query = Uri.UnescapeDataString(fixture.Requests[0].Uri.Query);
+            Assert.AreEqual("/v1.0/servicePrincipals", fixture.Requests[0].Uri.AbsolutePath);
+            StringAssert.StartsWith(query, "?$filter=appId in ('");
+            StringAssert.EndsWith(query, "')&$select=appId,displayName");
+            Assert.AreEqual(15, query.Split('\'').Length / 2);
+            Assert.AreEqual(1, Uri.UnescapeDataString(fixture.Requests[1].Uri.Query).Split('\'').Length / 2);
+            Assert.AreEqual(0, fixture.Requests[0].SdkRetries);
+            Assert.IsTrue(fixture.Events
+                .Where(item => item.Name == TelemetryConstants.ResourceUnitsEventName)
+                .All(item => item.Properties["QueryType"] == "Other"));
+        }
+
+        [TestMethod]
+        public async Task BlueprintNames_RetryWhenThrottled()
+        {
+            var throttled = Response("{}", HttpStatusCode.TooManyRequests);
+            throttled.Headers.Add("Retry-After", "7");
+            using var fixture = new Fixture(throttled, Response("""{"value":[]}"""));
+
+            var names = await fixture.Repository.GetBlueprintNamesAsync(_runId, [Guid.NewGuid()], CancellationToken.None);
+
+            Assert.AreEqual(0, names.Count);
+            Assert.AreEqual(2, fixture.Requests.Count);
+            CollectionAssert.AreEqual(new[] { TimeSpan.FromSeconds(7) }, _delays);
+        }
+
+        [TestMethod]
+        public async Task BlueprintNames_EmptyInputMakesNoRequest()
+        {
+            using var fixture = new Fixture();
+
+            var names = await fixture.Repository.GetBlueprintNamesAsync(_runId, [], CancellationToken.None);
+
+            Assert.AreEqual(0, names.Count);
             Assert.AreEqual(0, fixture.Requests.Count);
         }
 

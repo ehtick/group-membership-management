@@ -5,55 +5,102 @@ param tenantId string
 param functionAuthAppClientId string
 param enableFunctionAuthentication bool = false
 
-@description('ADF SQL SKU Name. Must be consistent with the tier/family/capacity params. Supported combinations: Basic/Basic/\'\'/5, S0|S1|S2/Standard/\'\'/10|20|50, GP_S_Gen5/GeneralPurpose/Gen5/<vCores>.')
-param adfDBSqlSkuName string = 'S0'
+@description('When true, deploy paired regional HR data factories and route them through the SQL failover-group listener.')
+param enableMultiRegion bool = false
+param secondaryLocation string = ''
 
-@description('ADF SQL SKU Tier')
-param adfDBSqlSkuTier string = 'Standard'
-
-@description('ADF SQL SKU Family. Leave empty for DTU-based SKUs.')
-param adfDBSqlSkuFamily string = ''
-
-@description('ADF SQL SKU Capacity')
-param adfDBSqlSkuCapacity int = 10
-
-@description('Number of most recent tables to retain in each of the users and mappings schemas. Cleanup of older tables is attempted after all non-cleanup activities succeed.')
+@description('Number of most recent tables to retain in each of the users, mappings and agents schemas. Cleanup of older users and mappings tables is attempted after all non-cleanup activities succeed, and of older agents tables after the agents load completes.')
 @minValue(2)
 param tablesToRetain int = 30
 
-var sqlServerName = '${solutionAbbreviation}-data-${environmentAbbreviation}'
+var secondaryRegionToken = 'sec'
+var primaryDataResourceGroupName = '${solutionAbbreviation}-data-${environmentAbbreviation}'
+var secondaryDataResourceGroupName = '${primaryDataResourceGroupName}-${secondaryRegionToken}'
+var primarySqlServerName = primaryDataResourceGroupName
+var sqlServerName = primarySqlServerName
 var sqlDataBaseName = '${solutionAbbreviation}-data-${environmentAbbreviation}-adf'
+var primaryFactoryName = '${solutionAbbreviation}-data-${environmentAbbreviation}-adf'
+var secondaryFactoryName = '${primaryFactoryName}-${secondaryRegionToken}'
+var storageAccountName = '${solutionAbbreviation}${environmentAbbreviation}adf'
+var secondaryStorageAccountName = toLower('${storageAccountName}${secondaryRegionToken}')
+var storageContainerName = 'csvcontainer'
+var storageSku = 'Standard_LRS'
+var primaryStorageAccountSecretName = 'adfStorageAccountName'
+var secondaryStorageAccountSecretName = 'adfStorageAccountNameSec'
 
-module sqlForHRData '../Infrastructure/adf/sql/template.bicep' = {
-  name: 'sqlForHRDataTemplate'
+@description('Name of the shared Log Analytics workspace.')
+param logAnalyticsName string = '${solutionAbbreviation}-data-${environmentAbbreviation}'
+
+module storageForHRData '../Infrastructure/adf/storage/storageAccount.bicep' = {
+  name: 'storageForHRDataTemplate'
   params: {
     location: location
-    environmentAbbreviation: environmentAbbreviation
-    solutionAbbreviation: solutionAbbreviation
-    tenantId: tenantId
-    sqlServerName: sqlServerName
-    adfSqlDataBaseName: sqlDataBaseName
-    adfDBSqlSkuName: adfDBSqlSkuName
-    adfDBSqlSkuTier: adfDBSqlSkuTier
-    adfDBSqlSkuFamily: adfDBSqlSkuFamily
-    adfDBSqlSkuCapacity: adfDBSqlSkuCapacity
+    storageAccountName: storageAccountName
+    containerName: storageContainerName
+    sku: storageSku
+    keyVaultName: primaryDataResourceGroupName
+    keyVaultResourceGroupName: primaryDataResourceGroupName
+    storageAccountSecretName: primaryStorageAccountSecretName
   }
 }
 
-module adfForHRData '../Infrastructure/adf/pipeline/template.bicep' = {
-  name: 'adfForHRDataTemplate'
+module secondaryStorageForHRData '../Infrastructure/adf/storage/storageAccount.bicep' = if (enableMultiRegion) {
+  name: 'secondaryStorageForHRDataTemplate'
+  scope: resourceGroup(secondaryDataResourceGroupName)
   params: {
+    location: secondaryLocation
+    storageAccountName: secondaryStorageAccountName
+    containerName: storageContainerName
+    sku: storageSku
+    keyVaultName: primaryDataResourceGroupName
+    keyVaultResourceGroupName: primaryDataResourceGroupName
+    storageAccountSecretName: secondaryStorageAccountSecretName
+  }
+}
+
+module primaryAdfForHRData '../Infrastructure/adf/pipeline/template.bicep' = {
+  name: 'primaryAdfForHRDataTemplate'
+  params: {
+    dataResourceGroupName: primaryDataResourceGroupName
     location: location
     environmentAbbreviation: environmentAbbreviation
     solutionAbbreviation: solutionAbbreviation
     tenantId: tenantId
     sqlServerName: sqlServerName
     sqlDatabaseName: sqlDataBaseName
+    azureDataFactoryName: primaryFactoryName
+    enableMultiRegion: enableMultiRegion
+    storageAccountSecretName: primaryStorageAccountSecretName
     functionAuthAppClientId: functionAuthAppClientId
     enableFunctionAuthentication: enableFunctionAuthentication
     tablesToRetain: tablesToRetain
+    logAnalyticsName: logAnalyticsName
   }
   dependsOn: [
-    sqlForHRData
+    storageForHRData
+  ]
+}
+
+module secondaryAdfForHRData '../Infrastructure/adf/pipeline/template.bicep' = if (enableMultiRegion) {
+  name: 'secondaryAdfForHRDataTemplate'
+  scope: resourceGroup(secondaryDataResourceGroupName)
+  params: {
+    dataResourceGroupName: primaryDataResourceGroupName
+    location: secondaryLocation
+    environmentAbbreviation: environmentAbbreviation
+    solutionAbbreviation: solutionAbbreviation
+    tenantId: tenantId
+    sqlServerName: sqlServerName
+    sqlDatabaseName: sqlDataBaseName
+    azureDataFactoryName: secondaryFactoryName
+    enableMultiRegion: enableMultiRegion
+    storageAccountSecretName: secondaryStorageAccountSecretName
+    functionAuthAppClientId: functionAuthAppClientId
+    enableFunctionAuthentication: enableFunctionAuthentication
+    tablesToRetain: tablesToRetain
+    logAnalyticsName: logAnalyticsName
+  }
+  dependsOn: [
+    secondaryStorageForHRData
   ]
 }

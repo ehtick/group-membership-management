@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using Models;
+using Models.Dashboard;
 using Repositories.Contracts;
 using System;
 using System.Collections.Generic;
@@ -127,7 +128,9 @@ namespace Repositories.SyncJobs.Tests
 
         public Task<SyncJob> GetSyncJobByTeamIdAndChannelIdAsync(Guid teamId, string channelId)
         {
-            throw new NotImplementedException();
+            var job = Jobs.FirstOrDefault(j => j.MembershipType == "TeamsChannelMembership"
+                && j.Channel != null && j.Channel.GroupId == teamId && j.Channel.ChannelId == channelId);
+            return Task.FromResult(job);
         }
 
         public Task InsertSyncJobAsync(SyncJob job)
@@ -173,6 +176,21 @@ namespace Repositories.SyncJobs.Tests
             if (job != null)
                 job.Destination = destination;
             return Task.CompletedTask;
+        }
+
+        public Task<DashboardSummary> GetDashboardSummaryAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(new DashboardSummary { QueriedAtUtc = DateTime.UtcNow });
+        }
+
+        public Task<ApprovalActivity> GetApprovalActivityAsync(int windowDays, CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(new ApprovalActivity { WindowDays = windowDays, QueriedAtUtc = DateTime.UtcNow });
+        }
+
+        public Task<OnBehalfOfActivity> GetOnBehalfOfActivityAsync(int windowDays, CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(new OnBehalfOfActivity { WindowDays = windowDays, QueriedAtUtc = DateTime.UtcNow });
         }
     }
 }

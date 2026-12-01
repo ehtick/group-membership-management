@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.OData.Query;
 using Microsoft.Graph;
 using Microsoft.Kiota.Abstractions;
+using System.Threading;
 using Microsoft.OData.ModelBuilder;
 using Microsoft.OData.UriParser;
 using Models;
@@ -256,6 +257,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _getJobDetailsHandler = new GetJobDetailsHandler(NullLogger<GetJobDetailsHandler>.Instance,
@@ -416,6 +418,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -511,8 +514,6 @@ namespace Services.Tests
         [TestMethod]
         public async Task PostTeamsChannelJob_OwnerWriterWithoutOnboarderRole_ReturnsForbidden()
         {
-            // The controller gate rejects TeamsChannel creation when the caller lacks the onboarder role.
-            // Owner + duplicate checks are set to succeed so the Forbid can ONLY originate from the controller gate.
             UseRolesContext(Roles.JOB_OWNER_WRITER);
             var teamId = Guid.NewGuid();
             _databaseSyncJobsRepository.Setup(x => x.GetSyncJobByTeamIdAndChannelIdAsync(teamId, "19:channel-A"))
@@ -529,7 +530,6 @@ namespace Services.Tests
         [TestMethod]
         public async Task PostTeamsChannelJob_WithOnboardingAuthorization_PassesGate()
         {
-            // Owner writer + onboarder clears the controller gate and the job proceeds.
             UseRolesContext(Roles.JOB_OWNER_WRITER, Roles.TEAMS_CHANNEL_ONBOARDER);
             var teamId = Guid.NewGuid();
             _databaseSyncJobsRepository.Setup(x => x.GetSyncJobByTeamIdAndChannelIdAsync(teamId, "19:channel-A"))
@@ -545,7 +545,6 @@ namespace Services.Tests
         [TestMethod]
         public async Task PostGroupMembershipJob_WithoutOnboarderRole_IsNotGated()
         {
-            // The onboarding gate applies only to TeamsChannel creation, not group jobs.
             UseRolesContext(Roles.JOB_OWNER_WRITER);
             _graphGroupRepository.Setup(x => x.IsEmailRecipientOwnerOfGroupAsync(It.IsAny<string>(), It.IsAny<Guid>(), It.IsAny<bool>()))
                 .ReturnsAsync(true);
@@ -573,7 +572,7 @@ namespace Services.Tests
                 new Claim(ClaimTypes.Name, "user@domain.com"),
                 new Claim("http://schemas.microsoft.com/identity/claims/objectidentifier", Guid.NewGuid().ToString())
             };
-            claims.AddRange(roles.Select(r => new Claim(ClaimTypes.Role, r)));
+            claims.AddRange(roles.Select(role => new Claim(ClaimTypes.Role, role)));
             _context = CreateHttpContext(claims);
             _httpContextAccessor.Setup(x => x.HttpContext).Returns(_context);
             _jobsController.ControllerContext = new ControllerContext { HttpContext = _context };
@@ -649,7 +648,7 @@ namespace Services.Tests
         [TestMethod]
         public async Task PostTeamsChannelJob_WhenGroupMembershipJobExistsForTeam_Saves()
         {
-            // A GroupMembership job on the same Team must not block a TeamsChannel save.
+            // US1: a GroupMembership job on the same Team must not block a TeamsChannel save.
             var teamId = Guid.NewGuid();
             var channelId = "19:channel-A";
             // Team-level (old) lookup would match the group job; channel-level lookup finds no duplicate.
@@ -687,6 +686,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -737,6 +737,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -803,6 +804,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -852,6 +854,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -894,6 +897,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -933,6 +937,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -975,6 +980,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -1020,6 +1026,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -1897,6 +1904,94 @@ namespace Services.Tests
         }
 
         [TestMethod]
+        [DataRow(false, "?$top=2&$skip=2", false)]
+        [DataRow(true, "?$top=2&$skip=2", false)]
+        [DataRow(false, "?$top=2", false)]
+        [DataRow(true, "?$top=2", false)]
+        [DataRow(false, "", false)]
+        [DataRow(true, "", false)]
+        [DataRow(false, "?$filter=Status eq 'Idle'&$top=2&$skip=2", true)]
+        [DataRow(true, "?$filter=Status eq 'Idle'&$top=2&$skip=2", true)]
+        public async Task GetJobs_CustomSort_EstimatedNextRunTime_SortsBeforePaging(
+            bool descending, string queryString, bool filtered)
+        {
+            var now = DateTime.UtcNow;
+            var jobs = CreateJobsWithDestinationNames(6);
+            for (var index = 0; index < jobs.Count; index++)
+            {
+                jobs[index].Id = Guid.Parse($"00000000-0000-0000-0000-{index + 1:D12}");
+            }
+
+            jobs[0].ScheduledDate = now.AddHours(4);
+            jobs[1].StartDate = now.AddHours(3);
+            jobs[1].ScheduledDate = now.AddHours(8);
+            jobs[3].ScheduledDate = now.AddHours(2);
+            jobs[3].Status = SyncStatus.InProgress.ToString();
+            jobs[5].ScheduledDate = now.AddHours(1);
+
+            _databaseSyncJobsRepository.Setup(x => x.GetSyncJobs(It.IsAny<bool>()))
+                .Returns(() => jobs.AsQueryable());
+            _graphGroupRepository.Setup(x => x.GetGroupsAsync(It.IsAny<List<Guid>>()))
+                .ReturnsAsync((List<Guid> ids) => ids.Select(id => new AzureADGroup { ObjectId = id }).ToList());
+            _httpContextAccessor.Setup(x => x.HttpContext).Returns(CreateHttpContext(new List<Claim>
+            {
+                new Claim(ClaimTypes.Role, Roles.JOB_TENANT_READER)
+            }));
+
+            var queryOptions = CreateQueryOptions(queryString);
+            var response = await _getJobsHandler.ExecuteAsync(new GetJobsRequest
+            {
+                QueryOptions = queryOptions,
+                CustomSortBy = "estimatedNextRunTime",
+                IsSortedDescending = descending
+            });
+            var requestCompletedAt = DateTime.UtcNow;
+            var latestExpectedNextRunTime = new DateTime(requestCompletedAt.Year, requestCompletedAt.Month,
+                requestCompletedAt.Day, requestCompletedAt.Hour, requestCompletedAt.Minute, 0, DateTimeKind.Utc)
+                .AddMinutes(5 - requestCompletedAt.Minute % 5);
+
+            var orderedIndices = descending ? new[] { 0, 1, 3, 5, 2, 4 } : new[] { 2, 4, 5, 3, 1, 0 };
+            var expectedJobs = orderedIndices.Where(index => !filtered || index != 3)
+                .Select(index => jobs[index]).ToList();
+            var totalItems = expectedJobs.Count;
+            var top = queryOptions.Top?.Value;
+            var skip = queryOptions.Skip?.Value ?? 0;
+            if (top.HasValue)
+            {
+                expectedJobs = expectedJobs.Skip(skip).Take(top.Value).ToList();
+            }
+
+            CollectionAssert.AreEqual(expectedJobs.Select(job => job.Id).ToList(),
+                response.Model.Select(job => job.SyncJobId).ToList());
+            Assert.AreEqual(totalItems, response.TotalItems);
+            Assert.AreEqual(top.HasValue ? (int)Math.Ceiling((double)totalItems / top.Value) : 1,
+                response.TotalNumberOfPages);
+            Assert.AreEqual(top.HasValue ? skip / top.Value + 1 : 1, response.CurrentPage);
+            foreach (var dto in response.Model)
+            {
+                var index = jobs.FindIndex(job => job.Id == dto.SyncJobId);
+                if (index == 2 || index == 4)
+                {
+                    Assert.IsTrue(dto.EstimatedNextRunTime > now);
+                    Assert.IsTrue(dto.EstimatedNextRunTime <= latestExpectedNextRunTime);
+                    Assert.AreEqual(0, dto.EstimatedNextRunTime.Minute % 5);
+                    Assert.AreEqual(0, dto.EstimatedNextRunTime.Second);
+                }
+                else
+                {
+                    Assert.AreEqual(index == 1 ? jobs[index].StartDate : jobs[index].ScheduledDate,
+                        dto.EstimatedNextRunTime);
+                }
+            }
+
+            var expectedGroupIds = expectedJobs.Select(job => job.Group.GroupId).ToList();
+            _graphGroupRepository.Verify(x => x.GetGroupsAsync(It.Is<List<Guid>>(ids =>
+                ids.Count == expectedGroupIds.Count && ids.All(id => expectedGroupIds.Contains(id)))), Times.Once);
+            _syncJobChangeRepository.Verify(x => x.GetLastSyncJobRecordBySyncJobIdAsync(It.IsAny<Guid>()),
+                Times.Exactly(expectedJobs.Count));
+        }
+
+        [TestMethod]
         public async Task GetJobs_CustomSort_LastModifiedTime_OnlyResolvesVisiblePageFromGraph()
         {
             var jobs = CreateJobsWithDestinationNames(50);
@@ -2441,6 +2536,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2500,6 +2596,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2561,6 +2658,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2621,6 +2719,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2673,6 +2772,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2740,6 +2840,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2802,6 +2903,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2863,6 +2965,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2924,6 +3027,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -2986,6 +3090,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3047,6 +3152,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3118,6 +3224,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3181,6 +3288,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3236,6 +3344,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3295,6 +3404,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3370,6 +3480,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3444,6 +3555,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3508,6 +3620,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3569,6 +3682,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3624,6 +3738,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3678,6 +3793,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3738,6 +3854,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3796,6 +3913,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);
@@ -3847,6 +3965,7 @@ namespace Services.Tests
                                                  _pendingConfigurationConfig.Object,
                                                  _serviceBusQueueRepository.Object,
                                                  _telemetryClient,
+                                                 Mock.Of<ITeamsChannelRepository>(),
                                                  _autoApproverQueueRepository.Object);
 
             _jobsController = new JobsController(_getJobsHandler, _patchJobsHandler, _postJobHandler, _getJobDetailsHandler, _postResetRequestHandler, NullLogger<JobsController>.Instance);

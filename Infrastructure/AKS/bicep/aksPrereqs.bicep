@@ -13,13 +13,8 @@ param environmentAbbreviation string
 @description('Resource location.')
 param location string
 
-@description('Services to create a workload identity + federated credential for.')
-param services array = [
-  {
-    name: 'JobTrigger'
-    serviceAccount: 'jobtrigger-sa'
-  }
-]
+@description('GMM service names that run on AKS (e.g. JobTrigger), from the aksServices parameter. One workload identity is created per service; its Kubernetes ServiceAccount is `<lowercase name>-sa`.')
+param aksServices array
 
 @description('When true, this deployment also creates the role assignments.')
 param setRBACPermissions bool = false
@@ -209,7 +204,17 @@ resource controlPlaneNodeSubnetNetworkContributor 'Microsoft.Authorization/roleA
   }
 }
 
-resource workloadIdentities 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = [for svc in services: {
-  name: '${solutionAbbreviation}-identity-${environmentAbbreviation}-aks-${svc.name}'
+resource controlPlaneOutboundPipNetworkContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (setRBACPermissions) {
+  name: guid(aksOutboundPip.id, aksControlPlaneIdentity.id, _networkContributorRoleId)
+  scope: aksOutboundPip
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', _networkContributorRoleId)
+    principalId: aksControlPlaneIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource workloadIdentities 'Microsoft.ManagedIdentity/userAssignedIdentities@2024-11-30' = [for svc in aksServices: {
+  name: '${solutionAbbreviation}-identity-${environmentAbbreviation}-aks-${svc}'
   location: location
 }]

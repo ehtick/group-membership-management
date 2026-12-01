@@ -28,13 +28,14 @@ test.describe('Admin Tests', () => {
     await page.goto(`${url}/Admin`);
 
     const tabs = page.getByRole('tab');
-    await expect(tabs).toHaveCount(5, { timeout: 20000 });
+    await expect(tabs).toHaveCount(6, { timeout: 20000 });
     await expect(tabs).toHaveText([
       'General',
       'Operations',
       'Custom Source',
       'AI',
       'Auto Approver',
+      'Health Dashboard',
     ]);
   });
 
@@ -44,7 +45,7 @@ test.describe('Admin Tests', () => {
 
     await page.getByRole('tab', { name: 'General', exact: true }).click();
 
-    await expect(page.getByText('Service Disruption Notification')).toBeVisible({ timeout: 20000 });
+    await expect(page.getByText('Notification Banner')).toBeVisible({ timeout: 20000 });
     await expect(page.getByLabel('Notification Message')).toBeVisible();
     await expect(page.getByLabel('Link Label')).toBeVisible();
     await expect(page.getByLabel('Link URL')).toBeVisible();
@@ -58,14 +59,36 @@ test.describe('Admin Tests', () => {
 
     const groupBasedToggleId = SettingKeyMap[SettingKey.IsAutoApprovalForGroupBasedSyncsEnabled];
     const orgLeaderToggleId = SettingKeyMap[SettingKey.IsAutoApprovalForRequestorIsOrgLeaderSyncsEnabled];
+    const leaderAssistantToggleId = SettingKeyMap[SettingKey.IsAutoApprovalForLeaderAssistantEnabled];
 
     await page.getByRole('tab', { name: 'General', exact: true }).click();
     await expect(page.locator(`#${groupBasedToggleId}`)).toHaveCount(0);
     await expect(page.locator(`#${orgLeaderToggleId}`)).toHaveCount(0);
+    await expect(page.locator(`#${leaderAssistantToggleId}`)).toHaveCount(0);
 
     await page.getByRole('tab', { name: 'Auto Approver', exact: true }).click();
     await expect(page.locator(`#${groupBasedToggleId}`)).toBeVisible({ timeout: 10000 });
     await expect(page.locator(`#${orgLeaderToggleId}`)).toBeVisible();
+    await expect(page.locator(`#${leaderAssistantToggleId}`)).toBeVisible();
+
+    // Per-part evaluation is always on and is no longer an administrator choice.
+    await expect(page.locator('#IsPerPartAutoApprovalEnabled')).toHaveCount(0);
+  });
+
+  test('Per-path sensitive attribute screening toggles render on the Auto Approver tab', async ({ page }) => {
+    const url = DOMAIN.startsWith('http://') || DOMAIN.startsWith('https://') ? DOMAIN : `https://${DOMAIN}`;
+    await page.goto(`${url}/Admin`);
+
+    const orgLeaderScreeningId = SettingKeyMap[SettingKey.IsSensitiveScreeningEnabledForOrgLeader];
+    const assistantScreeningId = SettingKeyMap[SettingKey.IsSensitiveScreeningEnabledForLeaderAssistant];
+
+    await page.getByRole('tab', { name: 'General', exact: true }).click();
+    await expect(page.locator(`#${orgLeaderScreeningId}`)).toHaveCount(0);
+
+    await page.getByRole('tab', { name: 'Auto Approver', exact: true }).click();
+    await expect(page.locator(`#${orgLeaderScreeningId}`)).toBeVisible({ timeout: 10000 });
+    await expect(page.locator(`#${assistantScreeningId}`)).toBeVisible();
+    await expect(page.getByText('Safeguards')).toHaveCount(0);
   });
 
   test('Initial disclaimer displays on first load', { tag: '@setup' }, async ({ page }) => {
@@ -228,6 +251,7 @@ test.describe('Admin Tests', () => {
 
     await expect(page.getByText('Create a new group')).toBeVisible({ timeout: 10000 });
     await page.getByText('Create a new group').click();
+    await page.getByRole('button', { name: 'Create M365 Group', exact: true }).click();
     await expect(page.getByPlaceholder('Enter the name of the group')).toBeVisible({ timeout: 10000 });
     console.log('✅ Group creation enabled and confirmed.');
 

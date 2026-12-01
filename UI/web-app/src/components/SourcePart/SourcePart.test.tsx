@@ -3,6 +3,7 @@
 
 import React from 'react';
 import { fireEvent, screen } from '@testing-library/react';
+import { vi } from 'vitest';
 import { SourcePart } from './SourcePart';
 import { renderWithProviders } from '../../testing/renderWithProviders';
 import rolesReducer from '../../store/roles.slice';
@@ -11,6 +12,41 @@ import type { RootState } from '../../store';
 import type { ISourcePart } from '../../models/ISourcePart';
 import { SourcePartType } from '../../models/SourcePartType';
 import { DestinationType } from '../../models/DestinationType';
+import type { HRSourcePart, HRSourcePartSource, IdentityType } from '../../models/HRSourcePart';
+import type { GroupMembershipSourcePart } from '../../models/GroupMembershipSourcePart';
+
+type HRQuerySourceStubProps = {
+  onSourceChange: (source: HRSourcePartSource, partId: string, title?: string) => void;
+  source: HRSourcePartSource;
+  partId: string;
+};
+
+vi.mock('../HRQuerySource', () => ({
+  HRQuerySource: ({ onSourceChange, source, partId }: HRQuerySourceStubProps) => (
+    <button
+      onClick={() =>
+        onSourceChange(
+          {
+            ...source,
+            filter: "users.EmployeeType_Code = 'FTE' AND agents.BlueprintId = 'approved'",
+          },
+          partId,
+          'Generated SQL title'
+        )
+      }
+    >
+      Edit SQL filter
+    </button>
+  ),
+}));
+
+vi.mock('../GroupQuerySource', () => ({
+  GroupQuerySource: ({ onSourceChange }: { onSourceChange: (sourceId: string, title: string) => void }) => (
+    <button onClick={() => onSourceChange('22222222-2222-4222-8222-222222222222', 'Changed group')}>
+      Change group source
+    </button>
+  ),
+}));
 
 const getRolesState = (overrides: Partial<RootState['roles']> = {}): RootState['roles'] => ({
   ...rolesReducer(undefined, { type: 'test/init' }),
@@ -20,12 +56,14 @@ const getRolesState = (overrides: Partial<RootState['roles']> = {}): RootState['
 });
 
 const getManageMembershipState = (
-  destinationOverride?: Partial<RootState['manageMembership']['selectedDestination']>
+  destinationOverride?: Partial<RootState['manageMembership']['selectedDestination']>,
+  sourceParts: ISourcePart[] = []
 ): RootState['manageMembership'] => {
   const base = manageMembershipReducer(undefined, { type: 'test/init' });
   return {
     ...base,
     selectedDestination: destinationOverride as RootState['manageMembership']['selectedDestination'],
+    sourceParts,
   };
 };
 
@@ -51,10 +89,15 @@ const mismatchedTeamsChannelDestination = {
   channelName: 'Other Channel',
 };
 
-const groupPart = (): ISourcePart => ({
+const groupPart = (identityTypes?: IdentityType[]): ISourcePart => ({
   id: 'part-1',
   title: 'All Users in Group',
-  query: { type: SourcePartType.GroupMembership, source: '', exclusionary: false },
+  query: {
+    type: SourcePartType.GroupMembership,
+    source: '11111111-1111-4111-8111-111111111111',
+    exclusionary: false,
+    ...(identityTypes === undefined ? {} : { identityTypes }),
+  },
   isNew: false,
   isExpanded: true,
 });
@@ -71,13 +114,29 @@ const teamsChannelPart = (): ISourcePart => ({
   isExpanded: true,
 });
 
+const sqlPart = (identityTypes?: IdentityType[]): ISourcePart => ({
+  id: 'part-1',
+  title: 'SQL rule',
+  query: {
+    type: SourcePartType.HR,
+    source: {
+      manager: { id: 1234, depth: 2 },
+      filter: "users.EmployeeType_Code = 'Vendor'",
+    },
+    exclusionary: false,
+    ...(identityTypes === undefined ? {} : { identityTypes }),
+  },
+  isNew: false,
+  isExpanded: true,
+});
+
 const renderSourcePart = (part: ISourcePart, destination: any, roleOverrides: Partial<RootState['roles']> = {}) =>
   renderWithProviders(
     <SourcePart partId={part.id} query={part.query} part={part} isEditable />,
     {
       preloadedState: {
         roles: getRolesState(roleOverrides),
-        manageMembership: getManageMembershipState(destination),
+        manageMembership: getManageMembershipState(destination, [part]),
       } as Partial<RootState>,
     }
   );
@@ -162,5 +221,103 @@ describe('SourcePart — TeamsChannel source', () => {
     expect(screen.getByDisplayValue('channel-001')).toBeInTheDocument();
     expect(screen.queryByDisplayValue('Other Team')).not.toBeInTheDocument();
     expect(screen.queryByDisplayValue('Other Channel')).not.toBeInTheDocument();
+  });
+});
+
+describe('SourcePart — SQL identity compatibility', () => {
+  it('preserves the exact identity selection when the friendly editor changes the filter and title', () => {
+    const part = sqlPart(['agents', 'users']);
+    const { store } = renderSourcePart(part, groupDestination);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit SQL filter' }));
+
+    const updated = store.getState().manageMembership.sourceParts[0];
+    const updatedQuery = updated.query as HRSourcePart;
+    expect(updatedQuery.identityTypes).toEqual(['agents', 'users']);
+    expect(updatedQuery.source).toEqual({
+      manager: { id: 1234, depth: 2 },
+      filter: "users.EmployeeType_Code = 'FTE' AND agents.BlueprintId = 'approved'",
+    });
+
+    expect(updated.title).toBe('Generated SQL title');
+  });
+
+  it('does not synthesize identityTypes when the legacy query omitted it', () => {
+    const { store } = renderSourcePart(sqlPart(), groupDestination);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit SQL filter' }));
+
+    expect(store.getState().manageMembership.sourceParts[0].query).not.toHaveProperty('identityTypes');
+  });
+
+  it('preserves the exact identity selection when inclusion changes', () => {
+    const { store } = renderSourcePart(sqlPart(['users', 'agents']), groupDestination);
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Remove people that match this rule' }));
+
+    const query = store.getState().manageMembership.sourceParts[0].query as HRSourcePart;
+    expect(query.exclusionary).toBe(true);
+    expect(query.identityTypes).toEqual(['users', 'agents']);
+    expect(query.source.filter).toBe("users.EmployeeType_Code = 'Vendor'");
+  });
+
+  it('keeps the rule unchanged when the current source type is re-selected', () => {
+    const part = sqlPart(['agents', 'users']);
+    const { store } = renderSourcePart(part, groupDestination);
+
+    fireEvent.click(screen.getByRole('combobox', { name: /select rule type/i }));
+    fireEvent.click(screen.getByRole('option', { name: 'HR' }));
+
+    expect(store.getState().manageMembership.sourceParts[0]).toEqual(part);
+  });
+
+  it('starts a fresh rule without identityTypes when a different source type is chosen', () => {
+    const { store } = renderSourcePart(sqlPart(['agents', 'users']), groupDestination);
+
+    fireEvent.click(screen.getByRole('combobox', { name: /select rule type/i }));
+    fireEvent.click(screen.getByRole('option', { name: 'Group Membership' }));
+
+    const query = store.getState().manageMembership.sourceParts[0].query;
+    expect(query.type).toBe(SourcePartType.GroupMembership);
+    expect(query).not.toHaveProperty('identityTypes');
+  });
+});
+
+describe('SourcePart — group identity compatibility', () => {
+  it('preserves the exact selection when the group picker changes the source', () => {
+    const { store } = renderSourcePart(groupPart(['agents', 'users']), groupDestination);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change group source' }));
+
+    const updated = store.getState().manageMembership.sourceParts[0];
+    expect((updated.query as GroupMembershipSourcePart).identityTypes).toEqual(['agents', 'users']);
+    expect((updated.query as GroupMembershipSourcePart).source).toBe('22222222-2222-4222-8222-222222222222');
+    expect(updated.title).toBe('Changed group');
+  });
+
+  it('does not synthesize identityTypes when the group picker changes a legacy part', () => {
+    const { store } = renderSourcePart(groupPart(), groupDestination);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change group source' }));
+
+    expect(store.getState().manageMembership.sourceParts[0].query).not.toHaveProperty('identityTypes');
+  });
+
+  it('preserves the exact selection when inclusion changes', () => {
+    const { store } = renderSourcePart(groupPart(['users']), groupDestination);
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Remove people that match this rule' }));
+
+    const query = store.getState().manageMembership.sourceParts[0].query as GroupMembershipSourcePart;
+    expect(query.exclusionary).toBe(true);
+    expect(query.identityTypes).toEqual(['users']);
+  });
+
+  it('does not render a visible identity selection control', () => {
+    renderSourcePart(groupPart(['agents']), groupDestination);
+
+    expect(screen.queryByText(/identity types?/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: /agents?|people|users/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: /identity|agents?|people|users/i })).not.toBeInTheDocument();
   });
 });

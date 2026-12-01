@@ -39,3 +39,6 @@ export * from './SyncJobHistory';
 export * from './SearchSyncHistoryByUserResult';
 export * from './SyncHistorySearchProgressUpdate';
 export * from './PostGroupResponse';
+export * from './DashboardSummary';
+export * from './ApprovalActivity';
+export * from './OnBehalfOfActivity';
